@@ -1,30 +1,44 @@
 #!/usr/bin/env bash
-# Build and manage the rustlin Axum gateway container.
+# Build and manage the rustlin gateway, Redis and PostgreSQL with Docker Compose.
 #
-#   ~/rustlin-gateway.sh            # build if needed, (re)start on :8787
-#   ~/rustlin-gateway.sh build      # build the gateway only
-#   ~/rustlin-gateway.sh restart
-#   ~/rustlin-gateway.sh stop
-#   ~/rustlin-gateway.sh status
-#   ~/rustlin-gateway.sh logs
+#   ~/rustlin-gateway.sh start     # build gateway, then start/update all 3 services and wait for healthy
+#   ~/rustlin-gateway.sh build     # build the gateway binary only (target/debug/rustlin-gateway)
+#   ~/rustlin-gateway.sh stop      # stop the three containers (volumes and data are kept)
+#   ~/rustlin-gateway.sh restart   # restart the gateway container without changing its environment
+#   ~/rustlin-gateway.sh status    # compose ps
+#   ~/rustlin-gateway.sh logs      # last 100 log lines from the three services
+#   ~/rustlin-gateway.sh down      # stop and remove the three containers; named volumes are kept
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+ENV_FILE="$REPO/.env"
+COMPOSE_FILE="$REPO/compose.yaml"
+
+# Values in .env are simple KEY=VALUE lines (generated passwords are hex).
+# Exporting them makes the build step and `docker compose` agree on RIG_IMAGE etc.
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  set +a
+fi
+
 IMAGE="${RIG_IMAGE:-rig-env:1.97.1}"
 NAME="${RUSTLIN_GATEWAY_NAME:-rustlin-gateway}"
-PORT="${RUSTLIN_GATEWAY_PORT:-8787}"
-MODEL="${RIG_MODEL:-openai/RadixArk/Qwen4-35B-A3B-NVFP4}"
-BASE_URL="${RIG_BASE_URL:-http://47.120.70.16:6024/v1}"
-API_KEY="${RIG_API_KEY:-sk-local-qwen4-placeholder}"
-CONCURRENCY="${RUSTLIN_MAX_CONCURRENCY:-8}"
-TOOLS="${RUSTLIN_RIG_TOOLS-read,edit,write,shell}"
-AGENT_BIN="${RUSTLIN_RIG_BIN:-/righome/bin/good}"
-PER_USER="${RUSTLIN_MAX_PER_USER:-1}"
-USERS_DIR="${RUSTLIN_USERS_DIR:-/righome/users}"
-SETTINGS_TEMPLATE="${RUSTLIN_SETTINGS_TEMPLATE:-/righome/settings.toml}"
-SKILLS_TEMPLATE="${RUSTLIN_SKILLS_TEMPLATE:-/righome/skills}"
-UID_BASE="${RUSTLIN_UID_BASE:-20001}"
-MAX_USERS="${RUSTLIN_MAX_USERS:-4096}"
+COMPOSE=(docker compose --project-directory "$REPO" -f "$COMPOSE_FILE")
+
+require_env() {
+  if [[ ! -f "$ENV_FILE" ]]; then
+    echo "rustlin-gateway.sh: $ENV_FILE not found." >&2
+    echo "  cp $REPO/.env.example $REPO/.env" >&2
+    echo "  then set POSTGRES_PASSWORD and REDIS_PASSWORD (e.g. openssl rand -hex 32), chmod 600 .env" >&2
+    exit 1
+  fi
+  if [[ -z "${POSTGRES_PASSWORD:-}" || -z "${REDIS_PASSWORD:-}" ]]; then
+    echo "rustlin-gateway.sh: POSTGRES_PASSWORD and REDIS_PASSWORD must be set in $ENV_FILE" >&2
+    exit 1
+  fi
+}
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   echo "rustlin-gateway.sh: image $IMAGE not found, building it from $REPO/Dockerfile ..." >&2
@@ -47,49 +61,59 @@ case "$cmd" in
     build
     ;;
   start)
+    require_env
     build
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
-    docker run -d --name "$NAME" --restart unless-stopped \
-      -p "$PORT:8787" \
-      -v "$REPO:/rig" \
-      -v rigtarget:/rig/target \
-      -v rigregistry:/usr/local/cargo/registry \
-      -v righome:/righome \
-      -w /rig \
-      -e RIG_HOME=/righome \
-      -e RIG_SOURCE=/rig \
-      -e RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-gnu \
-      -e OPENAI_API_KEY="$API_KEY" \
-      -e OPENAI_BASE_URL="$BASE_URL" \
-      -e RUSTLIN_RIG_BIN="$AGENT_BIN" \
-      -e RUSTLIN_RIG_MODEL="$MODEL" \
-      -e RUSTLIN_RIG_TOOLS="$TOOLS" \
-      -e RUSTLIN_MAX_CONCURRENCY="$CONCURRENCY" \
-      -e RUSTLIN_MAX_PER_USER="$PER_USER" \
-      -e RUSTLIN_USERS_DIR="$USERS_DIR" \
-      -e RUSTLIN_SETTINGS_TEMPLATE="$SETTINGS_TEMPLATE" \
-      -e RUSTLIN_SKILLS_TEMPLATE="$SKILLS_TEMPLATE" \
-      -e RUSTLIN_UID_BASE="$UID_BASE" \
-      -e RUSTLIN_MAX_USERS="$MAX_USERS" \
-      -e RUSTLIN_GATEWAY_ADDR=0.0.0.0:8787 \
-      "$IMAGE" \
-      /rig/target/debug/rustlin-gateway >/dev/null
-    echo "rustlin-gateway started on port $PORT (container $NAME)"
+    "${COMPOSE[@]}" config --quiet
+    if docker container inspect "$NAME" >/dev/null 2>&1; then
+      project="$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' "$NAME" 2>/dev/null || true)"
+      if [[ "$project" != "rustlin" ]]; then
+        echo "rustlin-gateway.sh: replacing legacy container $NAME with the Compose service ..." >&2
+        docker rm -f "$NAME" >/dev/null
+      fi
+    fi
+    "${COMPOSE[@]}" up -d --wait --wait-timeout 180
+    # `compose up` keeps an already-running gateway even when only the binary
+    # under the bind mount changed. Restart it so the freshly built binary is
+    # the process that is actually serving.
+    "${COMPOSE[@]}" restart rustlin-gateway >/dev/null
+    healthy=0
+    for _ in $(seq 1 40); do
+      state="$(docker inspect -f '{{.State.Health.Status}}' "$NAME" 2>/dev/null || true)"
+      if [[ "$state" == "healthy" ]]; then
+        healthy=1
+        break
+      fi
+      sleep 2
+    done
+    if [[ "$healthy" -ne 1 ]]; then
+      echo "rustlin-gateway.sh: gateway did not become healthy after restart" >&2
+      "${COMPOSE[@]}" logs --tail 50 rustlin-gateway >&2
+      exit 1
+    fi
+    echo "rustlin gateway stack is healthy; gateway listens on port ${RUSTLIN_GATEWAY_PORT:-8787}"
     ;;
   stop)
-    docker stop "$NAME"
+    require_env
+    "${COMPOSE[@]}" stop
     ;;
   restart)
-    docker restart "$NAME"
+    require_env
+    "${COMPOSE[@]}" restart rustlin-gateway
     ;;
   status)
-    docker ps -a --filter "name=$NAME" --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
+    require_env
+    "${COMPOSE[@]}" ps
     ;;
   logs)
-    docker logs --tail 100 "$NAME"
+    require_env
+    "${COMPOSE[@]}" logs --tail 100
+    ;;
+  down)
+    require_env
+    "${COMPOSE[@]}" down
     ;;
   *)
-    echo "usage: $0 [start|build|stop|restart|status|logs]" >&2
+    echo "usage: $0 [start|build|stop|restart|status|logs|down]" >&2
     exit 2
     ;;
 esac

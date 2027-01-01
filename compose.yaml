@@ -1,0 +1,112 @@
+name: rustlin
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  rustlin-postgres:
+    image: postgres:17-alpine
+    container_name: rustlin-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rustlin}
+      POSTGRES_USER: ${POSTGRES_USER:-rustlin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      TZ: UTC
+    volumes:
+      - rustlin-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    logging: *default-logging
+
+  rustlin-redis:
+    image: redis:7.4-alpine
+    container_name: rustlin-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-256mb}
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --appendfsync everysec --requirepass "$$REDIS_PASSWORD" --maxmemory "$$REDIS_MAXMEMORY" --maxmemory-policy noeviction
+    volumes:
+      - rustlin-redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    logging: *default-logging
+
+  rustlin-gateway:
+    image: ${RIG_IMAGE:-rig-env:1.97.1}
+    container_name: ${RUSTLIN_GATEWAY_NAME:-rustlin-gateway}
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${RUSTLIN_GATEWAY_PORT:-8787}:8787"
+    volumes:
+      - /home/zero/rig:/rig
+      - rigtarget:/rig/target
+      - rigregistry:/usr/local/cargo/registry
+      - righome:/righome
+    working_dir: /rig
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-rustlin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@rustlin-postgres:5432/${POSTGRES_DB:-rustlin}?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@rustlin-redis:6379/0
+      RUSTLIN_GATEWAY_ADDR: 0.0.0.0:8787
+      RUSTLIN_RIG_BIN: /righome/bin/good
+      RUSTLIN_RIG_MODEL: ${RIG_MODEL:-openai/RadixArk/Qwen4-35B-A3B-NVFP4}
+      RUSTLIN_RIG_TOOLS: ${RUSTLIN_RIG_TOOLS-read,edit,write,shell}
+      RUSTLIN_MAX_CONCURRENCY: ${RUSTLIN_MAX_CONCURRENCY:-8}
+      RUSTLIN_MAX_PER_USER: ${RUSTLIN_MAX_PER_USER:-1}
+      RUSTLIN_USERS_DIR: /righome/users
+      RUSTLIN_SETTINGS_TEMPLATE: /righome/settings.toml
+      RUSTLIN_SKILLS_TEMPLATE: /righome/skills
+      RUSTLIN_UID_BASE: ${RUSTLIN_UID_BASE:-20001}
+      RUSTLIN_MAX_USERS: ${RUSTLIN_MAX_USERS:-4096}
+      RUSTLIN_ACCESS_TTL_SECONDS: ${RUSTLIN_ACCESS_TTL_SECONDS:-1800}
+      RUSTLIN_REFRESH_TTL_SECONDS: ${RUSTLIN_REFRESH_TTL_SECONDS:-2592000}
+      RIG_HOME: /righome
+      RIG_SOURCE: /rig
+      RUSTUP_TOOLCHAIN: 1.97.1-x86_64-unknown-linux-gnu
+      OPENAI_BASE_URL: ${RIG_BASE_URL:-http://47.120.70.16:6024/v1}
+      OPENAI_API_KEY: ${RIG_API_KEY:-sk-local-qwen4-placeholder}
+    command: ["/rig/target/debug/rustlin-gateway"]
+    depends_on:
+      rustlin-postgres:
+        condition: service_healthy
+      rustlin-redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8787; printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; grep -q "\"ok\":true" <&3'
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+volumes:
+  rigtarget:
+    external: true
+  rigregistry:
+    external: true
+  righome:
+    external: true
+  rustlin-postgres-data:
+    name: rustlin-postgres-data
+  rustlin-redis-data:
+    name: rustlin-redis-data

@@ -1,33 +1,47 @@
-//! User accounts and per-user directories for the gateway.
+//! User accounts, refresh sessions, and per-user directories for the gateway.
 
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
+use redis::aio::ConnectionManager;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sqlx::postgres::{PgPool, PgPoolOptions};
 
 use crate::{ApiError, Config};
 
-/// A stored account. The bearer token itself is never written to disk.
+pub(crate) const ACCESS_TOKEN_PREFIX: &str = "rla_";
+pub(crate) const REFRESH_TOKEN_PREFIX: &str = "rlr_";
+const MAX_TOKEN_LENGTH: usize = 512;
+const STORE_TIMEOUT: Duration = Duration::from_secs(3);
+const ADVISORY_LOCK_KEY: i64 = 2_626_021_004;
+
+/// A stored account. Credentials themselves are never written to Postgres.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UserRecord {
     pub user_id: String,
     pub uid: u32,
-    pub token_sha256: String,
     pub created_at: u64,
 }
 
-/// The result of creating an account. `token` is shown only once.
+/// One short-lived access token plus one long-lived refresh token.
+#[derive(Debug)]
+pub struct TokenPair {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub access_expires_at: u64,
+    pub refresh_expires_at: u64,
+}
+
+/// A user together with a freshly issued token pair.
 #[derive(Debug)]
 pub struct NewUser {
     pub user: UserRecord,
-    pub token: String,
+    pub tokens: TokenPair,
 }
 
 /// Paths belonging to one user.
@@ -37,63 +51,65 @@ pub struct UserPaths {
     pub workspace: PathBuf,
 }
 
-/// Manages the account registry and on-disk user homes.
-#[derive(Clone, Debug)]
+/// Manages PostgreSQL accounts and refresh sessions, Redis access tokens, and
+/// on-disk user homes.
+#[derive(Clone)]
 pub struct UserStore {
+    pool: PgPool,
+    redis: ConnectionManager,
     root: PathBuf,
     settings_template: PathBuf,
     skills_template: PathBuf,
     uid_base: u32,
     max_users: usize,
-    index: Arc<RwLock<Option<AccountIndex>>>,
-}
-
-/// Accounts loaded once and updated whenever a new account or token is written.
-#[derive(Debug, Default)]
-struct AccountIndex {
-    by_token: HashMap<String, UserRecord>,
-    highest_uid: Option<u32>,
-}
-
-impl AccountIndex {
-    fn from_records(records: Vec<UserRecord>) -> Self {
-        let mut index = Self {
-            by_token: HashMap::with_capacity(records.len()),
-            highest_uid: None,
-        };
-        for user in records {
-            index.insert(user);
-        }
-        index
-    }
-
-    fn insert(&mut self, user: UserRecord) {
-        if self.highest_uid.is_none_or(|uid| user.uid > uid) {
-            self.highest_uid = Some(user.uid);
-        }
-        self.by_token.insert(user.token_sha256.clone(), user);
-    }
-
-    fn len(&self) -> usize {
-        self.by_token.len()
-    }
+    access_ttl_seconds: u64,
+    refresh_ttl_seconds: u64,
 }
 
 impl UserStore {
-    /// Creates a store description. Directories are created on first use.
-    pub fn new(config: &Config) -> Self {
-        Self {
+    /// Connects to PostgreSQL and Redis, creates the schema, and verifies both
+    /// stores are reachable.
+    pub async fn connect(config: &Config) -> Result<Self, ApiError> {
+        if config.database_url.trim().is_empty() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_url_missing",
+                "DATABASE_URL must name the gateway's PostgreSQL database",
+            ));
+        }
+        if config.redis_url.trim().is_empty() {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "redis_url_missing",
+                "REDIS_URL must name the gateway's Redis server",
+            ));
+        }
+
+        let connections = u32::try_from(config.max_concurrency.saturating_mul(2).max(8))
+            .unwrap_or(u32::MAX);
+        let pool = PgPoolOptions::new()
+            .max_connections(connections)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(&config.database_url)
+            .await
+            .map_err(db_error)?;
+        let client = redis::Client::open(config.redis_url.as_str()).map_err(redis_error)?;
+        let redis = ConnectionManager::new(client).await.map_err(redis_error)?;
+
+        let store = Self {
+            pool,
+            redis,
             root: config.users_dir.clone(),
             settings_template: config.settings_template.clone(),
             skills_template: config.skills_template.clone(),
             uid_base: config.uid_base,
             max_users: config.max_users,
-            index: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    pub(crate) fn accounts_dir(&self) -> PathBuf {
-        self.root.join(".accounts")
+            access_ttl_seconds: config.access_ttl_seconds,
+            refresh_ttl_seconds: config.refresh_ttl_seconds,
+        };
+        store.ensure_schema().await?;
+        store.ready().await?;
+        Ok(store)
     }
 
     /// Returns the filesystem locations for a user.
@@ -107,44 +123,119 @@ impl UserStore {
         }
     }
 
-    /// Finds an account by bearer token in the in-memory digest index.
-    pub fn authenticate(&self, token: &str) -> Result<Option<UserRecord>, ApiError> {
-        if token.is_empty() || token.len() > 512 {
-            return Ok(None);
-        }
-        self.load_index()?;
-        let candidate = hash_token(token);
-        let guard = self
-            .index
-            .read()
-            .map_err(|_| index_unavailable())?;
-        let Some(index) = guard.as_ref() else {
-            return Err(index_unavailable());
-        };
-        let Some(user) = index.by_token.get(&candidate) else {
-            return Ok(None);
-        };
-        if constant_time_eq(candidate.as_bytes(), user.token_sha256.as_bytes()) {
-            Ok(Some(user.clone()))
-        } else {
-            Ok(None)
-        }
+    async fn ensure_schema(&self) -> Result<(), ApiError> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                uid BIGINT NOT NULL UNIQUE,
+                created_at BIGINT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS refresh_sessions (
+                token_hash TEXT PRIMARY KEY,
+                family_id TEXT NOT NULL,
+                user_id TEXT NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+                created_at BIGINT NOT NULL,
+                expires_at BIGINT NOT NULL,
+                revoked_at BIGINT
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS rustlin_refresh_sessions_family
+             ON refresh_sessions (family_id)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS rustlin_refresh_sessions_user
+             ON refresh_sessions (user_id)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(())
     }
 
-    /// Creates an account and its private directories.
-    pub fn create_user(&self) -> Result<NewUser, ApiError> {
-        self.load_index()?;
-        let (count, highest_uid) = {
-            let guard = self
-                .index
-                .read()
-                .map_err(|_| index_unavailable())?;
-            let Some(index) = guard.as_ref() else {
-                return Err(index_unavailable());
-            };
-            (index.len(), index.highest_uid)
+    /// Checks that both external auth stores respond.
+    pub async fn ready(&self) -> Result<(), ApiError> {
+        let one: i32 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_error)?;
+        if one != 1 {
+            tracing::error!("postgres readiness query returned an unexpected value");
+            return Err(store_unavailable());
+        }
+        let mut ping = redis::cmd("PING");
+        let pong: String = self
+            .redis_query(&mut ping)
+            .await
+            .map_err(|_| store_unavailable())?;
+        if pong != "PONG" {
+            tracing::error!("redis readiness check returned an unexpected reply");
+            return Err(store_unavailable());
+        }
+        Ok(())
+    }
+
+    /// Finds the account attached to a live access token.
+    pub async fn authenticate(&self, token: &str) -> Result<Option<UserRecord>, ApiError> {
+        if token.is_empty() || token.len() > MAX_TOKEN_LENGTH {
+            return Ok(None);
+        }
+        let digest = hash_token(token);
+        let key = access_key(&digest);
+        let value: Option<String> = self.redis_query(redis::cmd("GET").arg(key)).await?;
+        let Some(value) = value else {
+            return Ok(None);
         };
-        if count >= self.max_users {
+        // Access tokens are bound to their refresh-token family. Revoking a
+        // family (logout or refresh-token reuse) therefore also rejects every
+        // access token that belongs to it, before the normal 30 minute TTL.
+        let Some((user_id, family_id)) = value.split_once('|') else {
+            tracing::error!("redis contained an access value without a family id");
+            return Ok(None);
+        };
+        let revoked: i64 = self
+            .redis_query(redis::cmd("EXISTS").arg(revoked_family_key(family_id)))
+            .await?;
+        if revoked != 0 {
+            return Ok(None);
+        }
+        let row: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT user_id, uid, created_at FROM users WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?;
+        Ok(row.and_then(record_from_row))
+    }
+
+    /// Creates an account, its private directories, and its first session.
+    pub async fn create_user(&self) -> Result<NewUser, ApiError> {
+        self.ensure_root()?;
+
+        let mut transaction = self.pool.begin().await.map_err(db_error)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(ADVISORY_LOCK_KEY)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM users")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+        if count >= i64::try_from(self.max_users).unwrap_or(i64::MAX) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_users",
@@ -152,172 +243,321 @@ impl UserStore {
             ));
         }
 
-        let uid = match highest_uid {
+        let highest: Option<i64> = sqlx::query_scalar("SELECT MAX(uid) FROM users")
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+        let next_uid = match highest {
             Some(uid) => uid.checked_add(1).ok_or_else(uid_exhausted)?,
-            None => self.uid_base,
+            None => i64::from(self.uid_base),
+        }
+        .max(i64::from(self.uid_base));
+        let uid = u32::try_from(next_uid).map_err(|_| uid_exhausted())?;
+
+        let id_bytes = random_bytes::<8>().map_err(|error| store_error("generate a user id", error))?;
+        let user_id = format!("u-{}", hex_encode(&id_bytes));
+        let created_at = now_secs();
+        let directory = self.root.join(&user_id);
+        if directory.exists() {
+            return Err(ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "user_id_exhausted",
+                "could not allocate a unique user id",
+            ));
+        }
+
+        sqlx::query("INSERT INTO users (user_id, uid, created_at) VALUES ($1, $2, $3)")
+            .bind(&user_id)
+            .bind(next_uid)
+            .bind(to_i64(created_at))
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+
+        if let Err(error) = provision_user(
+            &directory,
+            uid,
+            &self.settings_template,
+            &self.skills_template,
+        ) {
+            let _ = fs::remove_dir_all(&directory);
+            return Err(store_error("provision the user directories", error));
+        }
+        if let Err(error) = transaction.commit().await {
+            let _ = fs::remove_dir_all(&directory);
+            return Err(db_error(error));
+        }
+
+        let user = UserRecord {
+            user_id,
+            uid,
+            created_at,
         };
-        let uid = uid.max(self.uid_base);
-
-        self.ensure_root()?;
-        for _ in 0..16 {
-            let id_bytes = random_bytes::<8>().map_err(|error| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "user_store_error",
-                    format!("could not generate a user id: {error}"),
-                )
-            })?;
-            let user_id = format!("u-{}", hex_encode(&id_bytes));
-            let token = new_token()?;
-            let dir = self.root.join(&user_id);
-            if dir.exists() {
-                continue;
-            }
-
-            let user = UserRecord {
-                user_id: user_id.clone(),
-                uid,
-                token_sha256: hash_token(&token),
-                created_at: now_secs(),
-            };
-            self.provision(&user)?;
-            if let Err(error) = self.write_record(&user) {
-                let _ = fs::remove_dir_all(&dir);
+        let tokens = match self.start_session(&user).await {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                let _ = sqlx::query("DELETE FROM users WHERE user_id = $1")
+                    .bind(&user.user_id)
+                    .execute(&self.pool)
+                    .await;
+                let _ = fs::remove_dir_all(&directory);
                 return Err(error);
             }
-            let mut guard = self
-                .index
-                .write()
-                .map_err(|_| index_unavailable())?;
-            let Some(index) = guard.as_mut() else {
-                return Err(index_unavailable());
-            };
-            index.insert(user.clone());
-            return Ok(NewUser { user, token });
-        }
-
-        Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "user_id_exhausted",
-            "could not allocate a unique user id",
-        ))
+        };
+        Ok(NewUser { user, tokens })
     }
 
-    /// Issues a replacement token for a signed-in account and invalidates the
-    /// previous one. The caller must serialize concurrent token rotations.
-    pub fn rotate_token(&self, current: &UserRecord) -> Result<NewUser, ApiError> {
-        self.load_index()?;
-        let mut guard = self
-            .index
-            .write()
-            .map_err(|_| index_unavailable())?;
-        let Some(index) = guard.as_mut() else {
-            return Err(index_unavailable());
+    /// Rotates a refresh token. Presenting an already-used token revokes the
+    /// entire token family so that a replay cannot continue the session.
+    pub async fn refresh(&self, token: &str) -> Result<NewUser, ApiError> {
+        if token.is_empty() || token.len() > MAX_TOKEN_LENGTH {
+            return Err(invalid_refresh());
+        }
+        let now = to_i64(now_secs());
+        let old_hash = hash_token(token);
+        let mut transaction = self.pool.begin().await.map_err(db_error)?;
+        let row: Option<(String, String, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT family_id, user_id, expires_at, revoked_at
+             FROM refresh_sessions WHERE token_hash = $1 FOR UPDATE",
+        )
+        .bind(&old_hash)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(db_error)?;
+        let Some((family_id, user_id, expires_at, revoked_at)) = row else {
+            return Err(invalid_refresh());
         };
-        let Some(stored) = index.by_token.get(&current.token_sha256) else {
-            return Err(invalid_token());
-        };
-        if stored.user_id != current.user_id || stored.uid != current.uid {
-            return Err(invalid_token());
+
+        if revoked_at.is_some() {
+            sqlx::query(
+                "UPDATE refresh_sessions SET revoked_at = $1
+                 WHERE family_id = $2 AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(&family_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+            transaction.commit().await.map_err(db_error)?;
+            self.revoke_family_access(&family_id).await?;
+            return Err(invalid_refresh());
+        }
+        if expires_at <= now {
+            sqlx::query(
+                "UPDATE refresh_sessions SET revoked_at = $1
+                 WHERE family_id = $2 AND revoked_at IS NULL",
+            )
+                .bind(now)
+                .bind(&family_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(db_error)?;
+            transaction.commit().await.map_err(db_error)?;
+            self.revoke_family_access(&family_id).await?;
+            return Err(invalid_refresh());
         }
 
-        let token = new_token()?;
-        let mut updated = current.clone();
-        updated.token_sha256 = hash_token(&token);
-        self.write_record(&updated)?;
-        index.by_token.remove(&current.token_sha256);
-        index.insert(updated.clone());
+        let user_row: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT user_id, uid, created_at FROM users WHERE user_id = $1",
+        )
+        .bind(&user_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(db_error)?;
+        let Some(user) = user_row.and_then(record_from_row) else {
+            return Err(invalid_refresh());
+        };
+
+        let new_access = new_token(ACCESS_TOKEN_PREFIX)?;
+        let new_refresh = new_token(REFRESH_TOKEN_PREFIX)?;
+        let new_access_hash = hash_token(&new_access);
+        let new_refresh_hash = hash_token(&new_refresh);
+        let access_expires_at = now_secs().saturating_add(self.access_ttl_seconds);
+        let refresh_expires_at = now_secs().saturating_add(self.refresh_ttl_seconds);
+        let refresh_expires_db = to_i64(refresh_expires_at);
+
+        sqlx::query(
+            "INSERT INTO refresh_sessions
+                (token_hash, family_id, user_id, created_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&new_refresh_hash)
+        .bind(&family_id)
+        .bind(&user.user_id)
+        .bind(now)
+        .bind(refresh_expires_db)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db_error)?;
+        sqlx::query("UPDATE refresh_sessions SET revoked_at = $1 WHERE token_hash = $2")
+            .bind(now)
+            .bind(&old_hash)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db_error)?;
+
+        if let Err(error) = self
+            .store_access(
+                &new_access_hash,
+                &user.user_id,
+                &family_id,
+                self.access_ttl_seconds,
+            )
+            .await
+        {
+            return Err(error);
+        }
+        if let Err(error) = transaction.commit().await {
+            let _ = self.delete_access(&new_access_hash).await;
+            return Err(db_error(error));
+        }
+
         Ok(NewUser {
-            user: updated,
-            token,
+            user,
+            tokens: TokenPair {
+                access_token: new_access,
+                refresh_token: new_refresh,
+                access_expires_at,
+                refresh_expires_at,
+            },
         })
     }
 
-    fn load_index(&self) -> Result<(), ApiError> {
-        if self
-            .index
-            .read()
-            .map_err(|_| index_unavailable())?
-            .is_some()
+    /// Revokes the refresh-token family containing this token. An unknown or
+    /// already-revoked token is treated as success so logout is idempotent.
+    pub async fn logout(&self, token: &str) -> Result<bool, ApiError> {
+        if token.is_empty() || token.len() > MAX_TOKEN_LENGTH {
+            return Ok(false);
+        }
+        let token_hash = hash_token(token);
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT family_id FROM refresh_sessions WHERE token_hash = $1")
+                .bind(&token_hash)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+        let Some((family_id,)) = row else {
+            return Ok(false);
+        };
+        sqlx::query(
+            "UPDATE refresh_sessions SET revoked_at = COALESCE(revoked_at, $1)
+             WHERE family_id = $2",
+        )
+        .bind(to_i64(now_secs()))
+        .bind(&family_id)
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        self.revoke_family_access(&family_id).await?;
+        Ok(true)
+    }
+
+    async fn start_session(&self, user: &UserRecord) -> Result<TokenPair, ApiError> {
+        let now = now_secs();
+        let access_token = new_token(ACCESS_TOKEN_PREFIX)?;
+        let refresh_token = new_token(REFRESH_TOKEN_PREFIX)?;
+        let access_hash = hash_token(&access_token);
+        let refresh_hash = hash_token(&refresh_token);
+        let family_bytes = random_bytes::<8>().map_err(|error| store_error("generate a family id", error))?;
+        let family_id = format!("f-{}", hex_encode(&family_bytes));
+        let access_expires_at = now.saturating_add(self.access_ttl_seconds);
+        let refresh_expires_at = now.saturating_add(self.refresh_ttl_seconds);
+
+        sqlx::query(
+            "INSERT INTO refresh_sessions
+                (token_hash, family_id, user_id, created_at, expires_at)
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(&refresh_hash)
+        .bind(&family_id)
+        .bind(&user.user_id)
+        .bind(to_i64(now))
+        .bind(to_i64(refresh_expires_at))
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        if let Err(error) = self
+            .store_access(
+                &access_hash,
+                &user.user_id,
+                &family_id,
+                self.access_ttl_seconds,
+            )
+            .await
         {
-            return Ok(());
+            let _ = sqlx::query("DELETE FROM refresh_sessions WHERE token_hash = $1")
+                .bind(&refresh_hash)
+                .execute(&self.pool)
+                .await;
+            return Err(error);
         }
-        let loaded = AccountIndex::from_records(self.records()?);
-        let mut guard = self
-            .index
-            .write()
-            .map_err(|_| index_unavailable())?;
-        if guard.is_none() {
-            *guard = Some(loaded);
-        }
+
+        Ok(TokenPair {
+            access_token,
+            refresh_token,
+            access_expires_at,
+            refresh_expires_at,
+        })
+    }
+
+    async fn store_access(
+        &self,
+        token_hash: &str,
+        user_id: &str,
+        family_id: &str,
+        ttl: u64,
+    ) -> Result<(), ApiError> {
+        // `user_id` and `family_id` are generated locally and contain neither
+        // `|` nor whitespace, so the separator is unambiguous.
+        let mut command = redis::cmd("SET");
+        command
+            .arg(access_key(token_hash))
+            .arg(format!("{user_id}|{family_id}"))
+            .arg("EX")
+            .arg(ttl);
+        let _: String = self.redis_query(&mut command).await?;
         Ok(())
+    }
+
+    async fn revoke_family_access(&self, family_id: &str) -> Result<(), ApiError> {
+        // The marker outlives every access token issued for this family. It
+        // only needs to cover access TTL; using refresh TTL is a safe upper
+        // bound and keeps cleanup automatic.
+        let mut command = redis::cmd("SET");
+        command
+            .arg(revoked_family_key(family_id))
+            .arg("1")
+            .arg("EX")
+            .arg(self.refresh_ttl_seconds);
+        let _: String = self.redis_query(&mut command).await?;
+        Ok(())
+    }
+
+    async fn delete_access(&self, token_hash: &str) -> Result<(), ApiError> {
+        let _: i64 = self
+            .redis_query(redis::cmd("DEL").arg(access_key(token_hash)))
+            .await?;
+        Ok(())
+    }
+
+    async fn redis_query<T: redis::FromRedisValue>(
+        &self,
+        command: &mut redis::Cmd,
+    ) -> Result<T, ApiError> {
+        let mut connection = self.redis.clone();
+        match tokio::time::timeout(STORE_TIMEOUT, command.query_async(&mut connection)).await {
+            Ok(result) => result.map_err(redis_error),
+            Err(_) => {
+                tracing::error!("redis authentication command timed out");
+                Err(store_unavailable())
+            }
+        }
     }
 
     fn ensure_root(&self) -> Result<(), ApiError> {
         fs::create_dir_all(&self.root).map_err(|error| store_error("create the users directory", error))?;
-        set_mode(&self.root, 0o711)?;
-        let accounts = self.accounts_dir();
-        fs::create_dir_all(&accounts)
-            .map_err(|error| store_error("create the accounts directory", error))?;
-        set_mode(&accounts, 0o700)?;
-        Ok(())
-    }
-
-    fn records(&self) -> Result<Vec<UserRecord>, ApiError> {
-        let accounts = self.accounts_dir();
-        let entries = match fs::read_dir(&accounts) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(store_error("read the accounts directory", error)),
-        };
-        let mut users = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|error| store_error("read the accounts directory", error))?;
-            let path = entry.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-                continue;
-            }
-            let bytes = fs::read(&path).map_err(|error| store_error("read an account", error))?;
-            let user: UserRecord = serde_json::from_slice(&bytes).map_err(|error| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "user_store_error",
-                    format!("could not decode account {}: {error}", path.display()),
-                )
-            })?;
-            users.push(user);
-        }
-        Ok(users)
-    }
-
-    fn write_record(&self, user: &UserRecord) -> Result<(), ApiError> {
-        let json = serde_json::to_vec_pretty(user).map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "user_store_error",
-                format!("could not encode an account: {error}"),
-            )
-        })?;
-        let path = self.accounts_dir().join(format!("{}.json", user.user_id));
-        let temporary = self.accounts_dir().join(format!(".{}.tmp", user.user_id));
-        fs::write(&temporary, json).map_err(|error| store_error("write an account", error))?;
-        set_mode(&temporary, 0o600)?;
-        fs::rename(&temporary, &path).map_err(|error| store_error("install an account", error))?;
-        Ok(())
-    }
-
-    fn provision(&self, user: &UserRecord) -> Result<(), ApiError> {
-        let dir = self.root.join(&user.user_id);
-        let result = provision_user(
-            &dir,
-            user.uid,
-            &self.settings_template,
-            &self.skills_template,
-        );
-        if let Err(error) = result {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(store_error("provision the user directories", error));
-        }
+        set_io_mode(&self.root, 0o711).map_err(|error| store_error("set directory permissions", error))?;
         Ok(())
     }
 }
@@ -372,11 +612,6 @@ fn chown_tree(path: &Path, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn set_mode(path: &Path, mode: u32) -> Result<(), ApiError> {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|error| store_error("set directory permissions", error))
-}
-
 fn set_io_mode(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
@@ -387,18 +622,12 @@ fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn new_token() -> Result<String, ApiError> {
-    let bytes = random_bytes::<32>().map_err(|error| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "user_store_error",
-            format!("could not generate a token: {error}"),
-        )
-    })?;
-    Ok(format!("rlu_{}", hex_encode(&bytes)))
+pub(crate) fn new_token(prefix: &str) -> Result<String, ApiError> {
+    let bytes = random_bytes::<32>().map_err(|error| store_error("generate a token", error))?;
+    Ok(format!("{prefix}{}", hex_encode(&bytes)))
 }
 
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     hex_encode(Sha256::digest(token.as_bytes()).as_slice())
 }
 
@@ -412,15 +641,25 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
+fn access_key(token_hash: &str) -> String {
+    format!("rustlin:access:{token_hash}")
+}
+
+fn revoked_family_key(family_id: &str) -> String {
+    format!("rustlin:revoked-family:{family_id}")
+}
+
+pub(crate) fn record_from_row(row: (String, i64, i64)) -> Option<UserRecord> {
+    let uid = u32::try_from(row.1).ok()?;
+    if uid == 0 {
+        return None;
     }
-    let mut difference = 0_u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= a ^ b;
-    }
-    difference == 0
+    let created_at = u64::try_from(row.2).ok()?;
+    Some(UserRecord {
+        user_id: row.0,
+        uid,
+        created_at,
+    })
 }
 
 fn now_secs() -> u64 {
@@ -428,6 +667,10 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+fn to_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 fn store_error(action: &str, error: io::Error) -> ApiError {
@@ -438,26 +681,36 @@ fn store_error(action: &str, error: io::Error) -> ApiError {
     )
 }
 
+fn db_error(error: sqlx::Error) -> ApiError {
+    tracing::error!(%error, "postgres authentication operation failed");
+    store_unavailable()
+}
+
+fn redis_error(error: redis::RedisError) -> ApiError {
+    tracing::error!(%error, "redis authentication operation failed");
+    store_unavailable()
+}
+
+fn store_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "auth_unavailable",
+        "the authentication store is temporarily unavailable",
+    )
+}
+
+fn invalid_refresh() -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "invalid_refresh",
+        "the refresh token is invalid, expired, or already used",
+    )
+}
+
 fn uid_exhausted() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "uid_exhausted",
         "the gateway has no free user ids left",
-    )
-}
-
-fn index_unavailable() -> ApiError {
-    ApiError::new(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "gateway_state_error",
-        "the gateway's user index is unavailable",
-    )
-}
-
-fn invalid_token() -> ApiError {
-    ApiError::new(
-        StatusCode::UNAUTHORIZED,
-        "invalid_token",
-        "invalid bearer token",
     )
 }

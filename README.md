@@ -14,7 +14,7 @@
 | `crates/rig-core/src/catalog/models.json` | `openai` 供应商下新增模型条目 `RadixArk/Qwen4-35B-A3B-NVFP4`（Qwen4 35B A3B NVFP4，SGLang；context 1048576、output 65536、支持 tool_call）。 |
 | `README-DOCKER.md` | 新增 Docker 运行/重建的详细中文说明。 |
 | `README.md` | 本文件：rustlin 说明 + 上游 rig README。 |
-| `crates/rustlin-gateway`、`rustlin-gateway.sh` | 新增多用户 Axum HTTP/SSE 网关（`POST /api/users`、`/api/me`、`/api/chat`、`/api/chat/stream`、`/healthz`）：Bearer 鉴权、每用户 RIGHOME / workspace / Linux UID 隔离。 |
+| `crates/rustlin-gateway`、`rustlin-gateway.sh`、`compose.yaml`、`.env.example` | 新增多用户 Axum HTTP/SSE 网关（`POST /api/users`、`/api/auth/refresh`、`/api/auth/logout`、`/api/me`、`/api/chat`、`/api/chat/stream`、`/healthz`）：Redis 短期 access + PostgreSQL 长期 refresh、Bearer 鉴权、每用户 RIGHOME / workspace / Linux UID 隔离；Compose 同时运行 gateway、PostgreSQL、Redis。 |
 | `settings.minimal.toml` | 新增最小 agent 配置：保留工具、skills 等核心能力，关闭 TUI 等附加功能，编译时不再引入 `rig-tui` / `rig-plugins`。 |
 
 ## 快速开始（Docker）
@@ -75,24 +75,25 @@ docker build -t rig-env:1.97.1 .
 
 ## Axum 网关（rustlin-gateway）
 
-`crates/rustlin-gateway` 是给前端用的多用户 Axum HTTP/SSE 网关（监听 8787）：
+`crates/rustlin-gateway` 是给前端用的多用户 Axum HTTP/SSE 网关（监听 8787），运行在 Docker Compose 的三个服务里：`rustlin-gateway`、`rustlin-postgres`（PostgreSQL 17）和 `rustlin-redis`（Redis 7.4）。只有网关的 8787 发布到宿主机；PostgreSQL 和 Redis 只在私有网络内、各有独立卷。第一次启动先复制 `.env.example` 为 `.env`，把 `POSTGRES_PASSWORD`、`REDIS_PASSWORD` 改成随机值并 `chmod 600 .env`，再运行 `~/rustlin-gateway.sh start`（增量构建网关 → `compose up --wait` → 重启 gateway → 等 healthy）。`.env` 不入 git，密码不要贴日志。
 
-- `POST /api/users`：分配 `user_id`、Linux UID 和一次性返回的 bearer token（服务器只存 SHA-256）。之后每个请求带 `Authorization: Bearer <token>`。
+- `POST /api/users`：公开分配 `user_id`、Linux UID 和一对 token。`access_token`（`rla_…`）默认 30 分钟，Redis 只存它的 SHA-256 key 加 TTL；`refresh_token`（`rlr_…`）默认 30 天，PostgreSQL 只存它的 SHA-256。响应带 `expires_in`、`access_token_expires_at`、`refresh_expires_in`、`refresh_token_expires_at`；之后请求带 `Authorization: Bearer <access_token>`。
+- `POST /api/auth/refresh`：body `{"refresh_token":"rlr_…"}`，发一对新 token，旧 refresh 立即失效。重放已用 refresh 会撤销整个 token family（并立即封掉其所有 access）。客户端并发的 401 刷新请合并成一次；普通换票后旧 access 仍可用到自己的 TTL。
+- `POST /api/auth/logout`：凭 refresh 注销该 family，立即撤销 refresh 和 access；幂等。
 - `GET /api/me`：返回当前用户身份。
-- `POST /api/me/rotate-token`：凭当前 token 换发新 token；旧 token 立即失效，账户、UID 和会话不变。
 - `POST /api/chat`：请求 `{"text":"…","session":"可选"}`，完成后返回 JSON（`ok`、`user_id`、`text`、`session`、`usage`、`first_token_ms`）。
 - `POST /api/chat/stream`：同一个请求体；SSE 依次发 `start`、`text`（`{"delta":"…"}`）、`done`，失败时发 `error`；`start` / `done` 里有 `user_id`。模型调用工具前后产生的文字会实时发出，网关不自己造占位语。
-- `GET /healthz`：健康检查。所有响应带 CORS 头，`OPTIONS` 预检返回 204。
+- `GET /healthz`：同时检查 PostgreSQL 和 Redis，均正常才 200；任一存储不可用返回 **503 `auth_unavailable`**（不是 401，客户端不应因此登出）。所有响应带 CORS 头，`OPTIONS` 预检返回 204。
 
 续接会话时，把上一次响应的 `session`（数字和短横线）填回请求即可；会话按用户隔离，不同用户恰好使用同一个 id 也只见自己的会话。省略 `session` 会新建会话并返回新 id。
 
-账户摘要首次认证时载入内存索引，之后一次认证只算 SHA-256 并查表，不再每个请求逐个读账户 JSON。管理员直接改 `/righome/users/.accounts/` 后要重启网关才会生效。
+账户、UID 和 refresh 会话在 PostgreSQL（`users` / `refresh_sessions`，启动时自动建表）；短期 access 在 Redis。用户凭据只在创建/刷新时返回一次，服务器不存明文；旧的 `/righome/users/.accounts` 文件账户版已移除，本版不自动迁移旧账户（实际升级时无旧账户）。每个用户的正本在 `/righome/users/<user_id>/`（`righome/`、`workspace/`，各自 UID 所有、0700）。网关以 root 创建目录并 chown，随后把每个 agent 子进程降权到该用户自己的 UID/GID（清除附加组）；工具（read/edit/write/shell）也在这个 UID 下运行。用户之间不能互读会话或工作区。网关直接调用 `/righome/bin/good`，不再走会重新 cargo 构建的 `/rig/target/debug/rig` 启动器。
 
-每个用户的正本在 `/righome/users/<user_id>/`（`righome/`、`workspace/`，各自 UID 所有、0700）。网关以 root 创建目录并 chown，随后把每个 agent 子进程降权到该用户自己的 UID/GID（清除附加组）；工具（read/edit/write/shell）也在这个 UID 下运行。用户之间不能互读会话或工作区。网关直接调用 `/righome/bin/good`，不再走会重新 cargo 构建的 `/rig/target/debug/rig` 启动器。
+并发默认全网关 8 个 agent 进程、每用户 1 个（`RUSTLIN_MAX_CONCURRENCY` / `RUSTLIN_MAX_PER_USER`）；同一用户一次只跑一轮，新请求排队。这些信号量目前只在单个网关进程内；以后运行多个网关副本时要改用 Redis 分布式限流，并把 `righome` 的用户数据放到共享存储。`~/rustlin-gateway.sh` 管理 Compose 栈（`start` / `build` / `stop` / `restart` / `status` / `logs` / `down`）。`.env`、接口、存储、故障恢复、隔离边界与安全限制详见 `crates/rustlin-gateway/README.md`。
 
-并发默认全网关 8 个 agent 进程、每用户 1 个（`RUSTLIN_MAX_CONCURRENCY` / `RUSTLIN_MAX_PER_USER`）；同一用户一次只跑一轮，新请求排队。`~/rustlin-gateway.sh start` 会构建并启动 `rustlin-gateway` 容器（`--restart unless-stopped`，8787 → 8787）；`stop`/`restart` 可管理旧容器，但只有 `start` 会重新读取脚本里的环境变量。环境变量、接口响应、隔离边界与安全限制详见 `crates/rustlin-gateway/README.md`。
+> 注册接口目前开放、没有邮箱验证、管理员审批、注册限流或找回入口；没有管理员批量吊销/删除账户的 HTTP 接口。持有 refresh 可 logout 撤销整个 family。HTTP 还没有 TLS；上公网前需要 HTTPS 终止和防火墙。不要把 8787 直接明文暴露。
 
-> 注册接口目前开放、没有管理员批量吊销或删除账户的接口，也没有限流；持有当前 token 可用 `POST /api/me/rotate-token` 轮换。HTTP 还没有 TLS；上公网前需要 HTTPS 终止和防火墙。不要把 8787 直接明文暴露。
+部署验收（2027-01-01）：12 个单元测试 + 181 项黑盒检查通过；随后 DSH 子代理独立复验 **304 PASS / 0 FAIL**。
 
 ### 最小 agent 配置（settings.minimal.toml）
 
@@ -106,9 +107,9 @@ docker run --rm -v righome:/righome -v /home/zero/rig:/rig:ro rig-env:1.97.1 \
 - **保留**：`read` / `edit` / `write` / `shell` 工具，以及 `skills`、`agents_md`、模型、登录、会话、压缩、用量、打印。
 - **关闭**：终端界面整条 `rig-tui` 分支、`rig-plugins` 分支（含 traffic 记录）；`rig-basics` 里的 activity、attach / remote hosts、reload / update、`/plugins`、`/help` 命令和 welcome。
 - 生成工程 `/righome/project/Cargo.toml` 只依赖 `rig-harness` 和 `rig-basics`（不带 `tui` feature），不再引入 `rig-tui`、`rig-plugins`，因此那些代码和它们的依赖不参与编译。`rig-basics` 中的其他插件代码仍在同一 crate 内，只是在配置里关闭。
-- 配套的 `rig-run.sh` / `rustlin-gateway.sh` 以及网关默认 `RUSTLIN_RIG_TOOLS=read,edit,write,shell`；如要无工具，可显式设 `RUSTLIN_RIG_TOOLS=`。
+- 配套的 `.env.example` / `compose.yaml` 给网关默认 `RUSTLIN_RIG_TOOLS=read,edit,write,shell`；如要无工具，在 `.env` 里显式设 `RUSTLIN_RIG_TOOLS=` 后运行 `~/rustlin-gateway.sh start` 让容器读到新环境。
 
-配置可用 `RIG_HOME=/righome ... rig plugin check --build` 验证。直接让下一次网关请求触发构建也可以；想提前编译，可在网关容器里运行 `/rig/target/debug/rig build`。删除 `/righome/settings.toml` 即可恢复默认的完整插件集。
+配置可用 `RIG_HOME=/righome ... rig plugin check --build` 验证。多用户网关直接执行已经构建好的 `/righome/bin/good`，**不会**在请求时重新 cargo；模板变了仍要先用 launcher 重建 agent（`~/rig-run.sh` / `~/rig-rebuild.sh`），或在网关容器里运行 `/rig/target/debug/rig build` 预编译。删除 `/righome/settings.toml` 即可恢复默认的完整插件集，之后同样需要重建 agent。
 
 **实测**（同一台 aibox、同一 `rig-env:1.97.1`，空 `RIG_HOME` 全新构建，各测一次）：默认完整插件 858 秒（14m18s，cargo 报 14m13s），`/righome/target` 3.6G；最小配置 753 秒（12m33s，cargo 报 12m29s），target 3.1G。即时间约 -12%、target 约 -14%。编译大头是两者共用的依赖；`rig-tui` / `rig-plugins` 确实不再编译，但单次测速受机器负载影响，省时没有去掉的依赖占比那么显眼。
 

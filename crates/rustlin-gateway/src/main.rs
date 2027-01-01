@@ -18,6 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("RUSTLIN_GATEWAY_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_owned());
     let listener = tokio::net::TcpListener::bind(&address).await?;
     let local_address = listener.local_addr()?;
+    let state = AppState::connect(config.clone()).await?;
 
     tracing::info!(
         %local_address,
@@ -25,10 +26,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         concurrency = config.max_concurrency,
         max_per_user = config.max_per_user,
         users_dir = %config.users_dir.display(),
+        access_ttl_seconds = config.access_ttl_seconds,
+        refresh_ttl_seconds = config.refresh_ttl_seconds,
         "rustlin gateway listening"
     );
 
-    axum::serve(listener, router(AppState::new(config)))
+    axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 

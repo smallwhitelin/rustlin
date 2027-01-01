@@ -1,43 +1,4 @@
-use std::fs;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use super::*;
-
-struct Scratch {
-    root: PathBuf,
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn scratch() -> Result<(Scratch, UserStore), Box<dyn std::error::Error>> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)?
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "rustlin-gateway-test-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root)?;
-    let settings = root.join("template-settings.toml");
-    fs::write(&settings, "[plugins]\noff = [\"rig-tui\"]\n")?;
-    let skills = root.join("template-skills");
-    fs::create_dir_all(skills.join("writing-rig-plugins"))?;
-    fs::write(skills.join("writing-rig-plugins/SKILL.md"), "skill")?;
-    let config = Config {
-        users_dir: root.join("users"),
-        settings_template: settings,
-        skills_template: skills,
-        uid_base: 21_001,
-        ..Config::default()
-    };
-    let store = UserStore::new(&config);
-    Ok((Scratch { root }, store))
-}
 
 fn request(text: &str, session: Option<&str>) -> ChatRequest {
     ChatRequest {
@@ -102,7 +63,7 @@ fn error_body_has_a_stable_shape() {
 }
 
 #[test]
-fn defaults_include_the_standard_tools() {
+fn defaults_include_the_standard_tools_and_token_lifetimes() {
     let config = Config::default();
     assert_eq!(config.model, DEFAULT_MODEL);
     assert_eq!(config.tools, DEFAULT_TOOLS);
@@ -110,60 +71,12 @@ fn defaults_include_the_standard_tools() {
     assert_eq!(config.max_concurrency, DEFAULT_MAX_CONCURRENCY);
     assert_eq!(config.max_per_user, DEFAULT_MAX_PER_USER);
     assert_eq!(config.uid_base, DEFAULT_UID_BASE);
-}
-
-#[test]
-fn creates_private_isolated_homes() -> Result<(), Box<dyn std::error::Error>> {
-    let (_cleanup, store) = scratch()?;
-    let first = store.create_user()?;
-    let second = store.create_user()?;
-
-    assert_ne!(first.user.user_id, second.user.user_id);
-    assert_eq!(first.user.uid, 21_001);
-    assert_eq!(second.user.uid, 21_002);
-    assert_ne!(first.token, second.token);
-    assert_eq!(
-        store
-            .authenticate(&first.token)?
-            .map(|user| user.user_id),
-        Some(first.user.user_id.clone())
-    );
-    assert!(store.authenticate("not-a-token")?.is_none());
-
-    let first_paths = store.paths(&first.user);
-    let second_paths = store.paths(&second.user);
-    assert_ne!(first_paths.workspace, second_paths.workspace);
-    assert!(first_paths.workspace.is_dir());
-    assert!(first_paths.righome.join("settings.toml").is_file());
-    assert!(
-        first_paths
-            .righome
-            .join("skills/writing-rig-plugins/SKILL.md")
-            .is_file()
-    );
-    assert!(second_paths.righome.join("settings.toml").is_file());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        for paths in [&first_paths, &second_paths] {
-            let metadata = fs::metadata(&paths.righome)?;
-            assert_eq!(metadata.mode() & 0o777, 0o700);
-        }
-        assert_eq!(fs::metadata(&first_paths.righome)?.uid(), first.user.uid);
-        assert_eq!(fs::metadata(&second_paths.righome)?.uid(), second.user.uid);
-    }
-
-    let account_dir = store.accounts_dir();
-    let mut found_plaintext = false;
-    for entry in fs::read_dir(account_dir)? {
-        let bytes = fs::read(entry?.path())?;
-        if String::from_utf8_lossy(&bytes).contains(&first.token) {
-            found_plaintext = true;
-        }
-    }
-    assert!(!found_plaintext);
-    Ok(())
+    assert_eq!(config.access_ttl_seconds, DEFAULT_ACCESS_TTL_SECONDS);
+    assert_eq!(config.refresh_ttl_seconds, DEFAULT_REFRESH_TTL_SECONDS);
+    assert_eq!(DEFAULT_ACCESS_TTL_SECONDS, 1_800);
+    assert_eq!(DEFAULT_REFRESH_TTL_SECONDS, 2_592_000);
+    assert!(config.database_url.is_empty());
+    assert!(config.redis_url.is_empty());
 }
 
 #[test]
@@ -186,59 +99,70 @@ fn reads_only_a_complete_bearer_header() {
 }
 
 #[test]
-fn enforces_the_account_limit() -> Result<(), Box<dyn std::error::Error>> {
-    let (cleanup, store) = scratch()?;
-    let config = Config {
-        users_dir: cleanup.root.join("limited"),
-        settings_template: cleanup.root.join("template-settings.toml"),
-        skills_template: cleanup.root.join("template-skills"),
-        uid_base: 22_001,
-        max_users: 1,
-        ..Config::default()
-    };
-    let limited = UserStore::new(&config);
-    assert!(limited.create_user().is_ok());
-    let error = limited.create_user().err().map(|error| error.code);
-    assert_eq!(error.as_deref(), Some("too_many_users"));
-    assert!(store.create_user().is_ok());
+fn generated_tokens_have_the_right_shape_and_do_not_repeat() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut seen = std::collections::HashSet::new();
+    for (index, prefix) in [users::ACCESS_TOKEN_PREFIX, users::REFRESH_TOKEN_PREFIX]
+        .into_iter()
+        .enumerate()
+    {
+        for _ in 0..16 {
+            let token = users::new_token(prefix)?;
+            let Some(hex) = token.strip_prefix(prefix) else {
+                return Err(format!("token {index} lacks prefix {prefix}").into());
+            };
+            assert_eq!(hex.len(), 64);
+            assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(seen.insert(token));
+        }
+    }
     Ok(())
 }
 
 #[test]
-fn rotates_the_token_and_invalidates_the_previous_one() -> Result<(), Box<dyn std::error::Error>>
-{
-    let (cleanup, store) = scratch()?;
-    let first = store.create_user()?;
-    let rotated = store.rotate_token(&first.user)?;
-
-    assert_eq!(rotated.user.user_id, first.user.user_id);
-    assert_eq!(rotated.user.uid, first.user.uid);
-    assert_ne!(rotated.token, first.token);
-    assert!(store.authenticate(&first.token)?.is_none());
+fn hashes_are_stable_lowercase_sha256_hex() {
     assert_eq!(
-        store
-            .authenticate(&rotated.token)?
-            .map(|user| user.user_id),
-        Some(first.user.user_id.clone())
+        users::hash_token("abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    assert!(store.rotate_token(&first.user).is_err());
+    let token = "rla_0123456789abcdef";
+    let digest = users::hash_token(token);
+    assert_eq!(digest.len(), 64);
+    assert!(digest.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert_ne!(digest, token);
+    assert_eq!(digest, users::hash_token(token));
+}
 
-    let second = store.create_user()?;
-    assert_eq!(second.user.uid, first.user.uid + 1);
-
-    let reloaded = UserStore::new(&Config {
-        users_dir: cleanup.root.join("users"),
-        settings_template: cleanup.root.join("template-settings.toml"),
-        skills_template: cleanup.root.join("template-skills"),
-        uid_base: 21_001,
-        ..Config::default()
-    });
-    assert!(reloaded.authenticate(&first.token)?.is_none());
-    assert_eq!(
-        reloaded
-            .authenticate(&rotated.token)?
-            .map(|user| user.user_id),
-        Some(first.user.user_id.clone())
+#[test]
+fn record_rows_accept_only_valid_uids() {
+    let record = users::record_from_row(("u-abc".to_owned(), 20_001, 123));
+    assert!(record.is_some());
+    if let Some(record) = record {
+        assert_eq!(record.user_id, "u-abc");
+        assert_eq!(record.uid, 20_001);
+        assert_eq!(record.created_at, 123);
+    }
+    assert!(users::record_from_row(("u-abc".to_owned(), 0, 123)).is_none());
+    assert!(users::record_from_row(("u-abc".to_owned(), -1, 123)).is_none());
+    assert!(
+        users::record_from_row(("u-abc".to_owned(), i64::from(u32::MAX) + 1, 123)).is_none()
     );
-    Ok(())
+}
+
+#[test]
+fn refresh_request_requires_a_non_empty_token() {
+    let payload = Ok(Json(RefreshRequest {
+        refresh_token: "  rlr_abcdef  ".to_owned(),
+    }));
+    assert_eq!(refresh_token(payload).ok().as_deref(), Some("rlr_abcdef"));
+
+    for token in ["", "   ", "\n"] {
+        let payload = Ok(Json(RefreshRequest {
+            refresh_token: token.to_owned(),
+        }));
+        assert_eq!(
+            refresh_token(payload).err().map(|error| error.code).as_deref(),
+            Some("empty_refresh_token")
+        );
+    }
 }

@@ -29,7 +29,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
 mod users;
-pub use users::{NewUser, UserPaths, UserRecord, UserStore};
+pub use users::{NewUser, TokenPair, UserPaths, UserRecord, UserStore};
 
 /// The model every run uses unless `RUSTLIN_RIG_MODEL` overrides it.
 pub const DEFAULT_MODEL: &str = "openai/RadixArk/Qwen4-35B-A3B-NVFP4";
@@ -62,6 +62,12 @@ pub const DEFAULT_MAX_USERS: usize = 4096;
 /// The number of requests one user may run at once.
 pub const DEFAULT_MAX_PER_USER: usize = 1;
 
+/// How long a Redis-backed access token stays valid.
+pub const DEFAULT_ACCESS_TTL_SECONDS: u64 = 30 * 60;
+
+/// How long a refresh token stays valid before it must be used again.
+pub const DEFAULT_REFRESH_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
+
 /// The maximum request body size accepted by the gateway.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
@@ -88,6 +94,14 @@ pub struct Config {
     pub max_users: usize,
     /// The number of requests one user may run at once.
     pub max_per_user: usize,
+    /// PostgreSQL connection string for accounts and refresh sessions.
+    pub database_url: String,
+    /// Redis connection string for short-lived access tokens.
+    pub redis_url: String,
+    /// Lifetime of an access token in seconds.
+    pub access_ttl_seconds: u64,
+    /// Lifetime of a refresh token in seconds.
+    pub refresh_ttl_seconds: u64,
 }
 
 impl Default for Config {
@@ -103,6 +117,10 @@ impl Default for Config {
             uid_base: DEFAULT_UID_BASE,
             max_users: DEFAULT_MAX_USERS,
             max_per_user: DEFAULT_MAX_PER_USER,
+            database_url: String::new(),
+            redis_url: String::new(),
+            access_ttl_seconds: DEFAULT_ACCESS_TTL_SECONDS,
+            refresh_ttl_seconds: DEFAULT_REFRESH_TTL_SECONDS,
         }
     }
 }
@@ -164,6 +182,28 @@ impl Config {
                 _ => tracing::warn!(%value, "ignoring an invalid RUSTLIN_MAX_USERS"),
             }
         }
+        if let Ok(value) = std::env::var("DATABASE_URL")
+            && !value.is_empty()
+        {
+            config.database_url = value;
+        }
+        if let Ok(value) = std::env::var("REDIS_URL")
+            && !value.is_empty()
+        {
+            config.redis_url = value;
+        }
+        if let Ok(value) = std::env::var("RUSTLIN_ACCESS_TTL_SECONDS") {
+            match value.parse::<u64>() {
+                Ok(seconds) if seconds > 0 => config.access_ttl_seconds = seconds,
+                _ => tracing::warn!(%value, "ignoring an invalid RUSTLIN_ACCESS_TTL_SECONDS"),
+            }
+        }
+        if let Ok(value) = std::env::var("RUSTLIN_REFRESH_TTL_SECONDS") {
+            match value.parse::<u64>() {
+                Ok(seconds) if seconds > 0 => config.refresh_ttl_seconds = seconds,
+                _ => tracing::warn!(%value, "ignoring an invalid RUSTLIN_REFRESH_TTL_SECONDS"),
+            }
+        }
 
         config
     }
@@ -180,24 +220,28 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Builds the handler state, including the concurrency limiter.
-    pub fn new(config: Config) -> Self {
+    /// Connects to the auth stores and builds the handler state.
+    pub async fn connect(config: Config) -> Result<Self, ApiError> {
         let slots = Semaphore::new(config.max_concurrency);
-        let users = UserStore::new(&config);
-        Self {
+        let users = UserStore::connect(&config).await?;
+        Ok(Self {
             config: Arc::new(config),
             slots: Arc::new(slots),
             users: Arc::new(users),
             user_slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             provision_lock: Arc::new(AsyncMutex::new(())),
-        }
+        })
     }
 
-    fn authenticate(&self, headers: &HeaderMap) -> Result<UserRecord, ApiError> {
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<UserRecord, ApiError> {
         let token = bearer_token(headers)?;
-        self.users
-            .authenticate(token)?
-            .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "invalid_token", "invalid bearer token"))
+        self.users.authenticate(token).await?.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "the bearer token is invalid or expired",
+            )
+        })
     }
 
     fn user_semaphore(&self, user_id: &str) -> Result<Arc<Semaphore>, ApiError> {
@@ -230,7 +274,7 @@ impl AppState {
 
     async fn create_user(&self) -> Result<NewUser, ApiError> {
         let _guard = self.provision_lock.lock().await;
-        self.users.create_user()
+        self.users.create_user().await
     }
 }
 
@@ -280,7 +324,8 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/api/users", post(create_user))
         .route("/api/me", get(me))
-        .route("/api/me/rotate-token", post(rotate_token))
+        .route("/api/auth/refresh", post(refresh))
+        .route("/api/auth/logout", post(logout))
         .route("/api/chat", post(chat))
         .route("/api/chat/stream", post(chat_stream))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -396,9 +441,10 @@ impl GatewayEvent {
     }
 }
 
-/// A plain liveness response.
-async fn health() -> Json<Value> {
-    Json(json!({ "ok": true }))
+/// Reports readiness only while PostgreSQL and Redis both answer.
+async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+    state.users.ready().await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// Lets browser clients call the gateway from any origin. Authentication uses
@@ -468,6 +514,22 @@ fn validate_chat_request(request: ChatRequest) -> Result<ChatRequest, ApiError> 
     Ok(request)
 }
 
+fn credentials_json(state: &AppState, user: &UserRecord, tokens: &TokenPair) -> Value {
+    json!({
+        "ok": true,
+        "user_id": user.user_id,
+        "uid": user.uid,
+        "created_at": user.created_at,
+        "token_type": "Bearer",
+        "access_token": tokens.access_token,
+        "expires_in": state.config.access_ttl_seconds,
+        "access_token_expires_at": tokens.access_expires_at,
+        "refresh_token": tokens.refresh_token,
+        "refresh_expires_in": state.config.refresh_ttl_seconds,
+        "refresh_token_expires_at": tokens.refresh_expires_at,
+    })
+}
+
 /// Creates a new user and returns its id and one-time bearer token.
 async fn create_user(
     State(state): State<AppState>,
@@ -475,13 +537,7 @@ async fn create_user(
     let created = state.create_user().await?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({
-            "ok": true,
-            "user_id": created.user.user_id,
-            "token": created.token,
-            "uid": created.user.uid,
-            "created_at": created.user.created_at,
-        })),
+        Json(credentials_json(&state, &created.user, &created.tokens)),
     ))
 }
 
@@ -490,7 +546,7 @@ async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let user = state.authenticate(&headers)?;
+    let user = state.authenticate(&headers).await?;
     Ok(Json(json!({
         "ok": true,
         "user_id": user.user_id,
@@ -500,21 +556,45 @@ async fn me(
     })))
 }
 
-/// Issues a replacement bearer token and invalidates the previous one.
-async fn rotate_token(
+/// A refresh token, sent by the client that holds it.
+#[derive(Debug, Deserialize)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+fn refresh_token(payload: Result<Json<RefreshRequest>, JsonRejection>) -> Result<String, ApiError> {
+    let request = payload.map_err(rejected_json)?.0;
+    let token = request.refresh_token.trim();
+    if token.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "empty_refresh_token",
+            "`refresh_token` must not be empty",
+        ));
+    }
+    Ok(token.to_owned())
+}
+
+/// Exchanges a refresh token for a fresh access/refresh pair. The old refresh
+/// token is invalidated, and replay of it revokes that whole token family.
+async fn refresh(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    payload: Result<Json<RefreshRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    let user = state.authenticate(&headers)?;
-    let _guard = state.provision_lock.lock().await;
-    let rotated = state.users.rotate_token(&user)?;
-    Ok(Json(json!({
-        "ok": true,
-        "user_id": rotated.user.user_id,
-        "token": rotated.token,
-        "uid": rotated.user.uid,
-        "created_at": rotated.user.created_at,
-    })))
+    let token = refresh_token(payload)?;
+    let issued = state.users.refresh(&token).await?;
+    Ok(Json(credentials_json(&state, &issued.user, &issued.tokens)))
+}
+
+/// Revokes the refresh-token family the client presents. This is idempotent,
+/// and the short-lived access token naturally expires on its own.
+async fn logout(
+    State(state): State<AppState>,
+    payload: Result<Json<RefreshRequest>, JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let token = refresh_token(payload)?;
+    let revoked = state.users.logout(&token).await?;
+    Ok(Json(json!({ "ok": true, "revoked": revoked })))
 }
 
 /// Answers one message with the completed turn as JSON.
@@ -523,7 +603,7 @@ async fn chat(
     headers: HeaderMap,
     payload: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
-    let user = state.authenticate(&headers)?;
+    let user = state.authenticate(&headers).await?;
     let request = validate_chat_request(payload.map_err(rejected_json)?.0)?;
     let _permits = state.acquire(&user.user_id).await?;
     let turn = run_turn(&state.config, &state.users, &user, &request, None)
@@ -547,7 +627,7 @@ async fn chat_stream(
     headers: HeaderMap,
     payload: Result<Json<ChatRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let user = state.authenticate(&headers)?;
+    let user = state.authenticate(&headers).await?;
     let request = validate_chat_request(payload.map_err(rejected_json)?.0)?;
     let (sender, receiver) = mpsc::unbounded_channel::<GatewayEvent>();
 

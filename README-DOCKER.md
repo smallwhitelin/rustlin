@@ -11,7 +11,10 @@
 | `README-DOCKER.md` | 本说明 |
 | `.dockerignore` | 让 `docker build` 只取 `Dockerfile`（源码运行时挂载） |
 | `settings.minimal.toml` | 最小 agent 配置：保留 tools / skills / 会话等核心，编译时跳过 TUI 等分支 |
-| `rustlin-gateway.sh` | Axum 网关 `rustlin-gateway` 的构建 / 启停脚本 |
+| `rustlin-gateway.sh` | Axum 网关 + PostgreSQL + Redis 的 Compose 构建 / 启停脚本 |
+| `compose.yaml` | 三个服务 `rustlin-gateway`、`rustlin-postgres`、`rustlin-redis` 和独立数据卷 |
+| `.env.example` | `.env` 模板：数据库/Redis 密码、模型端点、并发、TTL 等；`.env` 不进 git |
+| `crates/rustlin-gateway/README.md` | 多用户网关的接口、token 刷新/注销、隔离和环境变量说明 |
 
 家目录里有两个指向本目录的符号链接：`~/rig-docker.sh` → `rig-run.sh`，
 `~/rig-rebuild.sh` → `rig-rebuild.sh`。
@@ -80,6 +83,77 @@
         -v rigregistry:/usr/local/cargo/registry -v righome:/righome -w /rig \
         rig-env:1.97.1 bash
 
+## 网关 Compose 栈：gateway + PostgreSQL + Redis
+
+登录凭据不再只放网关内存或本地 JSON 文件。现在用 Compose 在同一私有网络里运行三个服务：
+
+| 服务 / 容器 | 镜像 | 对外端口 | 持久化 |
+| --- | --- | --- | --- |
+| `rustlin-gateway` | `${RIG_IMAGE:-rig-env:1.97.1}` | `${RUSTLIN_GATEWAY_PORT:-8787}:8787` | 挂 `/home/zero/rig:/rig` 和外部卷 `rigtarget`、`rigregistry`、`righome` |
+| `rustlin-postgres` | `postgres:17-alpine` | 无（仅内部 5432） | `rustlin-postgres-data`：用户、Linux UID、refresh 会话 |
+| `rustlin-redis` | `redis:7.4-alpine` | 无（仅内部 6379） | `rustlin-redis-data`：短期 access token、撤销 family 标记；AOF everysec |
+
+首次启动（在 `/home/zero/rig`）：
+
+    cp .env.example .env
+    # 编辑 .env，把 POSTGRES_PASSWORD 和 REDIS_PASSWORD 换成两个不同的随机值（openssl rand -hex 32）
+    chmod 600 .env
+    ~/rustlin-gateway.sh start
+
+`start` 会增量 `cargo build -p rustlin-gateway`，`docker compose ... up -d --wait`
+（等 PostgreSQL/Redis 的 healthcheck 通过），然后重启 gateway 让刚编译的二进制真正生效并等待
+`/healthz` healthy。旧单容器 `rustlin-gateway` 没有 compose project 标签时会被先移除，再创建
+Compose 服务（应用名 `rustlin`）。`.env` 只存在宿主机、权限 600 且被 git 忽略；Compose 用它拼出
+容器内 `DATABASE_URL`、`REDIS_URL`，密码不会出现在 README/仓库里。
+
+    ~/rustlin-gateway.sh status     # 三服务状态/健康
+    ~/rustlin-gateway.sh logs       # 三服务末尾日志
+    ~/rustlin-gateway.sh restart    # 仅重启 gateway（不重新读 .env、不重建二进制）
+    ~/rustlin-gateway.sh stop       # 停三服务，保留容器和卷
+    ~/rustlin-gateway.sh down       # 删三服务容器，保留卷
+
+`docker restart rustlin-gateway` 不会读入修改后的 `.env`；改环境变量或代码后运行
+`~/rustlin-gateway.sh start`。`docker compose` 且只 build 的 `~/rustlin-gateway.sh build`
+不会动服务。不要删 `rustlin-postgres-data`、`rustlin-redis-data`（认证数据，升级前要备份）；
+也不要删旧的 `righome`、`rigtarget`、`rigregistry`。备份 PostgreSQL 可在宿主机运行
+`docker exec rustlin-postgres pg_dump -U rustlin rustlin > rustlin.sql`（输出含账户与 token 摘要，
+按敏感文件保护）。
+
+`.env` 可覆盖的网关变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | `rustlin` / `rustlin` / 必填 | PostgreSQL 数据库、用户和密码 |
+| `REDIS_PASSWORD` / `REDIS_MAXMEMORY` | 必填 / `256mb` | Redis requirepass（AOF everysec、noeviction） |
+| `RIG_MODEL` / `RIG_BASE_URL` / `RIG_API_KEY` | Qwen4 模型 / 本机 6024 端点 / 本地占位密钥 | agent 模型和端点 |
+| `RUSTLIN_RIG_TOOLS` | `read,edit,write,shell` | 给 agent 的工具 |
+| `RUSTLIN_MAX_CONCURRENCY` / `RUSTLIN_MAX_PER_USER` | `8` / `1` | 全网关 / 每用户同时 agent 进程上限 |
+| `RUSTLIN_MAX_USERS` / `RUSTLIN_UID_BASE` | `4096` / `20001` | 用户数和首个 Linux UID |
+| `RUSTLIN_ACCESS_TTL_SECONDS` | `1800` | 短期 access token：Redis key TTL，也是 API 的 `expires_in` |
+| `RUSTLIN_REFRESH_TTL_SECONDS` | `2592000` | 长期 refresh token：PostgreSQL 会话到期（30 天） |
+
+网关还认 `DATABASE_URL`、`REDIS_URL`、`RUSTLIN_GATEWAY_ADDR`、`RUSTLIN_USERS_DIR`、
+`RUSTLIN_SETTINGS_TEMPLATE`、`RUSTLIN_SKILLS_TEMPLATE`、`RUSTLIN_RIG_BIN`，完整契约与错误码见
+`crates/rustlin-gateway/README.md`。不要把 PostgreSQL 5432 或 Redis 6379 发布到宿主机/公网。
+
+认证流程概要：`POST /api/users` 返回一次性的 `access_token`（`rla_…`，服务端只在 Redis 存
+SHA-256 key）和 `refresh_token`（`rlr_…`，服务端只在 PostgreSQL 存 SHA-256）。聊天请求用
+`Authorization: Bearer <access_token>`；access 默认 30 分钟后 `401 invalid_token`。用
+`POST /api/auth/refresh`（body `{"refresh_token":"rlr_…"}`）串行换一对新 token：旧 refresh 立即
+失效，普通刷新后旧 access 仍可用到自己的 TTL。重放旧的已用 refresh 会撤销整个 token family
+（包括所有 access 和刚换出的 refresh）；`POST /api/auth/logout` 同样立刻撤销整个 family。
+Redis 或 PostgreSQL 故障使认证返回 `503 auth_unavailable` 而非 401，客户端此时不应删除 token
+或登出。并发刷新请合并（single-flight），不要用同一 refresh 并发请求。当前没有手机号/密码
+登录、找回入口、注册限流或管理员删用户的 HTTP 接口，注册接口公开；上公网前要加 HTTPS 终止
+和防火墙，并注意每个用户的并发限制目前仅在同一网关进程内有效。
+
+部署验收（2027-01-01，本机 aibox）实测通过：12 个无外部依赖的 cargo 单测，以及 181 项真实
+端到端检查——创建 4 个 UID 20001–20004 用户；无/坏 token 401；access 过期与 refresh 轮换；
+旧 refresh 重放导致新 access 也立即 401；logout 立即撤销；工具 shell 以分配 UID 运行；用户 2
+无法读用户 1 的 0700 目录；PostgreSQL/Redis 分别停掉时认证 503、恢复后自愈；重启网关后会话
+仍有效；测试结束清空测试账户、会话和凭据。验收脚本是临时测试工具，不在仓库中。
+随后由 DSH 子代理独立从干净基线复验：**304 PASS / 0 FAIL**；测试账户、PG 行与 Redis 键均已清空。
+
 ## 最小配置（编译时跳过 TUI 等）
 
 仓库根目录的 `settings.minimal.toml` 放到 RIG_HOME（`righome` 卷的 `/righome/settings.toml`）：
@@ -102,16 +176,20 @@ activity、attach / remote hosts、reload / update、`/plugins`、`/help`、welc
       -e RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-gnu \
       rig-env:1.97.1 /rig/target/debug/rig plugin check --build
 
-设置或修改 `/righome/settings.toml` 后，下次 rig 启动（含 `~/rig-run.sh`
-或网关的新请求）会重新生成工程并增量构建；也可以先在运行中的网关容器
-执行 `docker exec rustlin-gateway /rig/target/debug/rig build` 预编译。
+设置或修改 `/righome/settings.toml` 后，下一次走 launcher 的 `~/rig-run.sh` /
+`~/rig-rebuild.sh` 会重新生成工程并增量构建；也可以执行
+`docker exec rustlin-gateway /rig/target/debug/rig build` 预编译，构建成功的
+`good` 会落到 `/righome/bin/`。已经运行的 `rustlin-gateway` **不会**因为模板文件变了就自己
+重新 cargo；新请求直接运行的是上一次构建好的 `/righome/bin/good`。
 `rustlin-gateway` 默认给 agent 加 `--tools=read,edit,write,shell`，并使用最小配置；多用户版直接调用已编译的 `/righome/bin/good`，每用户同时最多 1 轮、全网关同时最多 8 轮（默认值，可用 `RUSTLIN_MAX_PER_USER` / `RUSTLIN_MAX_CONCURRENCY` 覆盖）。
 
 新用户由 `POST /api/users` 建立，目录在 `/righome/users/<user_id>/`，网关将其 agent 子进程降到分配的 Linux UID 再执行，因此每个用户只能看到自己的 `righome/settings.toml`、skills、workspace 和会话。请保留 `/righome/settings.toml` 和 `/righome/skills/` 作为新用户模板；修改它们不会回填已有用户。
 
 会话续接：把响应中的 `session` id 填回 `/api/chat` 或 `/api/chat/stream`。网关给直接运行的 `good` 设置 `RIG_SESSION` 环境变量（launcher 的 `-r` 不适用于 `good`）。会话 id 按用户隔离，同 id 在两个用户下是两份独立会话。
 
-改完网关代码用 `~/rustlin-gateway.sh start` 重建并应用（会重建容器并带上新环境变量，如 `RUSTLIN_RIG_BIN=/righome/bin/good`）。单纯 `docker restart` 不会改环境变量，可能仍指向旧启动器。
+改完网关代码或 `.env` 用 `~/rustlin-gateway.sh start` 增量编译并由 Compose 更新服务，脚本会重启
+gateway 让新二进制生效并等 healthy。只执行 `docker restart rustlin-gateway` 不会重读 `.env`；
+环境变量是创建容器时确定的，改 `.env` 后必须走 `start`（或 `docker compose up -d`）。
 
 全新构建单次实测（同机、同镜像、空 RIG_HOME）：默认完整插件 858 秒（14m18s，
 cargo 报 14m13s），target 3.6G；最小配置 753 秒（12m33s，cargo 报 12m29s），
