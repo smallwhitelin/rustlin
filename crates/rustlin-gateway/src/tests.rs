@@ -73,10 +73,40 @@ fn defaults_include_the_standard_tools_and_token_lifetimes() {
     assert_eq!(config.uid_base, DEFAULT_UID_BASE);
     assert_eq!(config.access_ttl_seconds, DEFAULT_ACCESS_TTL_SECONDS);
     assert_eq!(config.refresh_ttl_seconds, DEFAULT_REFRESH_TTL_SECONDS);
+    assert_eq!(config.turn_timeout_seconds, DEFAULT_TURN_TIMEOUT_SECONDS);
+    assert_eq!(
+        config.refresh_cleanup_interval_seconds,
+        DEFAULT_REFRESH_CLEANUP_INTERVAL_SECONDS
+    );
     assert_eq!(DEFAULT_ACCESS_TTL_SECONDS, 1_800);
     assert_eq!(DEFAULT_REFRESH_TTL_SECONDS, 2_592_000);
+    assert_eq!(DEFAULT_TURN_TIMEOUT_SECONDS, 1_800);
+    assert_eq!(DEFAULT_REFRESH_CLEANUP_INTERVAL_SECONDS, 3_600);
     assert!(config.database_url.is_empty());
     assert!(config.redis_url.is_empty());
+}
+
+#[test]
+fn agent_environment_does_not_forward_authentication_secrets() {
+    let forwarded: Vec<&str> = AGENT_ENV_PASSTHROUGH
+        .iter()
+        .chain(AGENT_ENV_MODEL.iter())
+        .copied()
+        .collect();
+    for secret in ["DATABASE_URL", "REDIS_URL", "POSTGRES_PASSWORD", "REDIS_PASSWORD"] {
+        assert!(
+            !forwarded.contains(&secret),
+            "{secret} must never be exported to an agent"
+        );
+    }
+    assert!(forwarded.contains(&"OPENAI_API_KEY"));
+    assert!(forwarded.contains(&"PATH"));
+}
+
+#[test]
+fn turn_timeout_is_reported_as_gateway_timeout() {
+    let error = RunError::new("turn_timeout", "too slow");
+    assert_eq!(error.status(), StatusCode::GATEWAY_TIMEOUT);
 }
 
 #[test]

@@ -19,6 +19,8 @@ pub(crate) const REFRESH_TOKEN_PREFIX: &str = "rlr_";
 const MAX_TOKEN_LENGTH: usize = 512;
 const STORE_TIMEOUT: Duration = Duration::from_secs(3);
 const ADVISORY_LOCK_KEY: i64 = 2_626_021_004;
+/// Keep expired refresh rows for a short forensic window before pruning them.
+const REFRESH_ROW_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 /// A stored account. Credentials themselves are never written to Postgres.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -161,6 +163,20 @@ impl UserStore {
         .execute(&self.pool)
         .await
         .map_err(db_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS rustlin_refresh_sessions_active
+             ON refresh_sessions (family_id) WHERE revoked_at IS NULL",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS rustlin_refresh_sessions_expires
+             ON refresh_sessions (expires_at)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(db_error)?;
         Ok(())
     }
 
@@ -210,10 +226,25 @@ impl UserStore {
         if revoked != 0 {
             return Ok(None);
         }
+        let now = to_i64(now_secs());
+        // Redis carries the fast lookup, but PostgreSQL is the source of truth
+        // for family revocation. This also rejects access tokens if the Redis
+        // revocation marker was lost or a logout could not write it.
         let row: Option<(String, i64, i64)> = sqlx::query_as(
-            "SELECT user_id, uid, created_at FROM users WHERE user_id = $1",
+            "SELECT u.user_id, u.uid, u.created_at
+             FROM users u
+             WHERE u.user_id = $1
+               AND EXISTS (
+                   SELECT 1 FROM refresh_sessions rs
+                   WHERE rs.family_id = $2
+                     AND rs.user_id = u.user_id
+                     AND rs.revoked_at IS NULL
+                     AND rs.expires_at > $3
+               )",
         )
         .bind(user_id)
+        .bind(family_id)
+        .bind(now)
         .fetch_optional(&self.pool)
         .await
         .map_err(db_error)?;
@@ -316,6 +347,21 @@ impl UserStore {
         let now = to_i64(now_secs());
         let old_hash = hash_token(token);
         let mut transaction = self.pool.begin().await.map_err(db_error)?;
+        // A refresh and a logout (or replay) for one family must be ordered
+        // against the whole family, not just against one leaf row. Without
+        // this lock logout can miss a refresh row inserted by a concurrent
+        // transaction under READ COMMITTED.
+        let initial: Option<(String,)> = sqlx::query_as(
+            "SELECT family_id FROM refresh_sessions WHERE token_hash = $1",
+        )
+        .bind(&old_hash)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(db_error)?;
+        let Some((family_id,)) = initial else {
+            return Err(invalid_refresh());
+        };
+        lock_refresh_family(&mut transaction, &family_id).await?;
         let row: Option<(String, String, i64, Option<i64>)> = sqlx::query_as(
             "SELECT family_id, user_id, expires_at, revoked_at
              FROM refresh_sessions WHERE token_hash = $1 FOR UPDATE",
@@ -430,26 +476,52 @@ impl UserStore {
             return Ok(false);
         }
         let token_hash = hash_token(token);
+        let mut transaction = self.pool.begin().await.map_err(db_error)?;
         let row: Option<(String,)> =
             sqlx::query_as("SELECT family_id FROM refresh_sessions WHERE token_hash = $1")
                 .bind(&token_hash)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *transaction)
                 .await
                 .map_err(db_error)?;
         let Some((family_id,)) = row else {
             return Ok(false);
         };
+        lock_refresh_family(&mut transaction, &family_id).await?;
         sqlx::query(
             "UPDATE refresh_sessions SET revoked_at = COALESCE(revoked_at, $1)
              WHERE family_id = $2",
         )
         .bind(to_i64(now_secs()))
         .bind(&family_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db_error)?;
+        transaction.commit().await.map_err(db_error)?;
+        self.revoke_family_access(&family_id).await?;
+        Ok(true)
+    }
+
+    /// Deletes refresh rows that expired beyond the short retention window.
+    /// Returns the number of rows removed.
+    pub async fn cleanup_expired_sessions(&self) -> Result<u64, ApiError> {
+        let cutoff = to_i64(now_secs().saturating_sub(REFRESH_ROW_RETENTION_SECONDS));
+        let result = sqlx::query(
+            "WITH expired AS (
+                 SELECT token_hash FROM refresh_sessions
+                 WHERE expires_at <= $1
+                 ORDER BY expires_at
+                 LIMIT 5000
+                 FOR UPDATE SKIP LOCKED
+             )
+             DELETE FROM refresh_sessions rs
+             USING expired
+             WHERE rs.token_hash = expired.token_hash",
+        )
+        .bind(cutoff)
         .execute(&self.pool)
         .await
         .map_err(db_error)?;
-        self.revoke_family_access(&family_id).await?;
-        Ok(true)
+        Ok(result.rows_affected())
     }
 
     async fn start_session(&self, user: &UserRecord) -> Result<TokenPair, ApiError> {
@@ -560,6 +632,20 @@ impl UserStore {
         set_io_mode(&self.root, 0o711).map_err(|error| store_error("set directory permissions", error))?;
         Ok(())
     }
+}
+
+/// Serializes refresh/logout operations for one token family. The lock is held
+/// until the current transaction commits or rolls back.
+async fn lock_refresh_family(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    family_id: &str,
+) -> Result<(), ApiError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("rustlin:family:{family_id}"))
+        .execute(&mut **transaction)
+        .await
+        .map_err(db_error)?;
+    Ok(())
 }
 
 fn provision_user(

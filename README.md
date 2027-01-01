@@ -89,11 +89,11 @@ docker build -t rig-env:1.97.1 .
 
 账户、UID 和 refresh 会话在 PostgreSQL（`users` / `refresh_sessions`，启动时自动建表）；短期 access 在 Redis。用户凭据只在创建/刷新时返回一次，服务器不存明文；旧的 `/righome/users/.accounts` 文件账户版已移除，本版不自动迁移旧账户（实际升级时无旧账户）。每个用户的正本在 `/righome/users/<user_id>/`（`righome/`、`workspace/`，各自 UID 所有、0700）。网关以 root 创建目录并 chown，随后把每个 agent 子进程降权到该用户自己的 UID/GID（清除附加组）；工具（read/edit/write/shell）也在这个 UID 下运行。用户之间不能互读会话或工作区。网关直接调用 `/righome/bin/good`，不再走会重新 cargo 构建的 `/rig/target/debug/rig` 启动器。
 
-并发默认全网关 8 个 agent 进程、每用户 1 个（`RUSTLIN_MAX_CONCURRENCY` / `RUSTLIN_MAX_PER_USER`）；同一用户一次只跑一轮，新请求排队。这些信号量目前只在单个网关进程内；以后运行多个网关副本时要改用 Redis 分布式限流，并把 `righome` 的用户数据放到共享存储。`~/rustlin-gateway.sh` 管理 Compose 栈（`start` / `build` / `stop` / `restart` / `status` / `logs` / `down`）。`.env`、接口、存储、故障恢复、隔离边界与安全限制详见 `crates/rustlin-gateway/README.md`。
+并发默认全网关 8 个 agent 进程、每用户 1 个（`RUSTLIN_MAX_CONCURRENCY` / `RUSTLIN_MAX_PER_USER`）；同一用户一次只跑一轮，新请求排队。这些信号量目前只在单个网关进程内；以后运行多个网关副本时要改用 Redis 分布式限流，并把 `righome` 的用户数据放到共享存储。每轮默认最多 `RUSTLIN_TURN_TIMEOUT_SECONDS=1800` 秒（含工具）；超时 JSON 返回 `504 turn_timeout`，SSE 发 `error` 且不发 `done`，并先让 rig 清理工具进程。agent 子进程的环境只透传白名单，拿不到 `DATABASE_URL`、`REDIS_URL` 等网关凭据。同一 token family 的 refresh/logout 在 PostgreSQL 串行化，access 校验以数据库是否仍有活跃 refresh 行为真源；过期超过 7 天的 refresh 行由后台清理（间隔 `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS=3600`）。`~/rustlin-gateway.sh` 管理 Compose 栈（`start` / `build` / `stop` / `restart` / `status` / `logs` / `down`）。`.env`、接口、存储、故障恢复、隔离边界与安全限制详见 `crates/rustlin-gateway/README.md`。
 
 > 注册接口目前开放、没有邮箱验证、管理员审批、注册限流或找回入口；没有管理员批量吊销/删除账户的 HTTP 接口。持有 refresh 可 logout 撤销整个 family。HTTP 还没有 TLS；上公网前需要 HTTPS 终止和防火墙。不要把 8787 直接明文暴露。
 
-部署验收（2027-01-01）：12 个单元测试 + 181 项黑盒检查通过；随后 DSH 子代理独立复验 **304 PASS / 0 FAIL**。
+部署验收（2027-01-01）：14 个单元测试 + 314 项黑盒检查通过（含超时清理、环境白名单、并发 refresh/logout 与过期清理）；随后 DSH 子代理独立复验最终有效 **345/345 通过**。
 
 ### 最小 agent 配置（settings.minimal.toml）
 

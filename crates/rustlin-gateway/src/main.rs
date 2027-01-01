@@ -20,6 +20,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let local_address = listener.local_addr()?;
     let state = AppState::connect(config.clone()).await?;
 
+    let cleanup_state = state.clone();
+    let cleanup_interval =
+        std::time::Duration::from_secs(config.refresh_cleanup_interval_seconds);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(cleanup_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            match cleanup_state.cleanup_expired_sessions().await {
+                Ok(removed) if removed > 0 => {
+                    tracing::info!(removed, "pruned expired refresh sessions");
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not prune expired refresh sessions");
+                }
+            }
+        }
+    });
+
     tracing::info!(
         %local_address,
         model = %config.model,
@@ -28,6 +48,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         users_dir = %config.users_dir.display(),
         access_ttl_seconds = config.access_ttl_seconds,
         refresh_ttl_seconds = config.refresh_ttl_seconds,
+        turn_timeout_seconds = config.turn_timeout_seconds,
+        refresh_cleanup_interval_seconds = config.refresh_cleanup_interval_seconds,
         "rustlin gateway listening"
     );
 

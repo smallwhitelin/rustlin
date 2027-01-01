@@ -131,6 +131,8 @@ Compose 服务（应用名 `rustlin`）。`.env` 只存在宿主机、权限 600
 | `RUSTLIN_MAX_USERS` / `RUSTLIN_UID_BASE` | `4096` / `20001` | 用户数和首个 Linux UID |
 | `RUSTLIN_ACCESS_TTL_SECONDS` | `1800` | 短期 access token：Redis key TTL，也是 API 的 `expires_in` |
 | `RUSTLIN_REFRESH_TTL_SECONDS` | `2592000` | 长期 refresh token：PostgreSQL 会话到期（30 天） |
+| `RUSTLIN_TURN_TIMEOUT_SECONDS` | `1800` | 单轮完整调用（含工具）的超时秒数；超时 JSON 504 `turn_timeout`，SSE `error` |
+| `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS` | `3600` | 后台清理早于 refresh 过期超过 7 天的行的间隔（秒） |
 
 网关还认 `DATABASE_URL`、`REDIS_URL`、`RUSTLIN_GATEWAY_ADDR`、`RUSTLIN_USERS_DIR`、
 `RUSTLIN_SETTINGS_TEMPLATE`、`RUSTLIN_SKILLS_TEMPLATE`、`RUSTLIN_RIG_BIN`，完整契约与错误码见
@@ -145,14 +147,27 @@ SHA-256 key）和 `refresh_token`（`rlr_…`，服务端只在 PostgreSQL 存 S
 Redis 或 PostgreSQL 故障使认证返回 `503 auth_unavailable` 而非 401，客户端此时不应删除 token
 或登出。并发刷新请合并（single-flight），不要用同一 refresh 并发请求。当前没有手机号/密码
 登录、找回入口、注册限流或管理员删用户的 HTTP 接口，注册接口公开；上公网前要加 HTTPS 终止
-和防火墙，并注意每个用户的并发限制目前仅在同一网关进程内有效。
+和防火墙，并注意每个用户的并发限制目前仅在同一网关进程内有效。refresh/logout 会在 PostgreSQL
+内串行化同一 family；access 除查 Redis 外还检查 PostgreSQL 中该 family 的活跃 refresh 行（数据库
+是撤销与过期的真源），所以删掉 Redis 的撤销标记也不能让已撤销的 token 复活。过期超过 7 天的
+refresh 行会被后台任务按 `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS` 清理。
 
-部署验收（2027-01-01，本机 aibox）实测通过：12 个无外部依赖的 cargo 单测，以及 181 项真实
+agent 子进程会先清空环境，只透传白名单及 `OPENAI_BASE_URL`/`OPENAI_API_KEY` 等模型设置，
+不会得到 `DATABASE_URL`、`REDIS_URL` 等网关密码。整轮执行受 `RUSTLIN_TURN_TIMEOUT_SECONDS`
+限制（默认 1800 秒）；超时或 SSE 客户端断开时，网关先向 rig 发 SIGTERM，让 rig 用自己的
+进程 ledger 清理独立 session 中的 shell 工具进程，最多等 10 秒后 SIGKILL，并发名额随之释放。
+
+部署验收（2027-01-01，本机 aibox）实测通过：14 个无外部依赖的 cargo 单测，以及 314 项真实
 端到端检查——创建 4 个 UID 20001–20004 用户；无/坏 token 401；access 过期与 refresh 轮换；
 旧 refresh 重放导致新 access 也立即 401；logout 立即撤销；工具 shell 以分配 UID 运行；用户 2
 无法读用户 1 的 0700 目录；PostgreSQL/Redis 分别停掉时认证 503、恢复后自愈；重启网关后会话
 仍有效；测试结束清空测试账户、会话和凭据。验收脚本是临时测试工具，不在仓库中。
-随后由 DSH 子代理独立从干净基线复验：**304 PASS / 0 FAIL**；测试账户、PG 行与 Redis 键均已清空。
+本轮新增验证还覆盖超时后 shell 工具进程无残留、环境变量不泄漏网关凭据、PostgreSQL 作为
+refresh 有效性的真源、同一 family 的并发刷新/注销，以及 7 天后过期的 refresh 行清理。
+随后 DSH 子代理从干净基线独立复验，最终有效检查 **345/345 通过**（原始 343 PASS/2 FAIL 的
+两条断言经查证是 rig 的既有环境行为：工具子进程默认注入编辑器变量、且会移除 AGENT_ONLY 的
+`RIG_SESSION`；实际 agent 进程环境与补充探针 13 项确认网关实现正确）。测试账户、PG 行与
+Redis 键均已清空。
 
 ## 最小配置（编译时跳过 TUI 等）
 

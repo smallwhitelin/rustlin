@@ -68,8 +68,37 @@ pub const DEFAULT_ACCESS_TTL_SECONDS: u64 = 30 * 60;
 /// How long a refresh token stays valid before it must be used again.
 pub const DEFAULT_REFRESH_TTL_SECONDS: u64 = 30 * 24 * 60 * 60;
 
+/// How long one complete agent turn may run unless overridden.
+pub const DEFAULT_TURN_TIMEOUT_SECONDS: u64 = 30 * 60;
+
+/// How often expired refresh-token rows are pruned unless overridden.
+pub const DEFAULT_REFRESH_CLEANUP_INTERVAL_SECONDS: u64 = 60 * 60;
+
+/// How long a timed-out or disconnected agent may take to finish its clean
+/// shutdown, including stopping the process groups of its tools.
+const TURN_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
 /// The maximum request body size accepted by the gateway.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Environment variables that a model run may inherit from the gateway.
+///
+/// This is deliberately an allowlist: the gateway process also holds the
+/// PostgreSQL and Redis URLs, which must never be exposed to shell tools.
+const AGENT_ENV_PASSTHROUGH: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "RUST_LOG",
+    "RIG_SOURCE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
+
+/// Model-provider settings that are intentionally given to an agent run.
+const AGENT_ENV_MODEL: &[&str] = &["OPENAI_BASE_URL", "OPENAI_API_KEY"];
 
 /// Settings for a gateway instance.
 #[derive(Clone, Debug)]
@@ -102,6 +131,10 @@ pub struct Config {
     pub access_ttl_seconds: u64,
     /// Lifetime of a refresh token in seconds.
     pub refresh_ttl_seconds: u64,
+    /// Maximum duration of one complete turn, including tool calls.
+    pub turn_timeout_seconds: u64,
+    /// Interval between expired refresh-session cleanups.
+    pub refresh_cleanup_interval_seconds: u64,
 }
 
 impl Default for Config {
@@ -121,6 +154,8 @@ impl Default for Config {
             redis_url: String::new(),
             access_ttl_seconds: DEFAULT_ACCESS_TTL_SECONDS,
             refresh_ttl_seconds: DEFAULT_REFRESH_TTL_SECONDS,
+            turn_timeout_seconds: DEFAULT_TURN_TIMEOUT_SECONDS,
+            refresh_cleanup_interval_seconds: DEFAULT_REFRESH_CLEANUP_INTERVAL_SECONDS,
         }
     }
 }
@@ -204,6 +239,23 @@ impl Config {
                 _ => tracing::warn!(%value, "ignoring an invalid RUSTLIN_REFRESH_TTL_SECONDS"),
             }
         }
+        if let Ok(value) = std::env::var("RUSTLIN_TURN_TIMEOUT_SECONDS") {
+            match value.parse::<u64>() {
+                Ok(seconds) if seconds > 0 => config.turn_timeout_seconds = seconds,
+                _ => tracing::warn!(%value, "ignoring an invalid RUSTLIN_TURN_TIMEOUT_SECONDS"),
+            }
+        }
+        if let Ok(value) = std::env::var("RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS") {
+            match value.parse::<u64>() {
+                Ok(seconds) if seconds > 0 => config.refresh_cleanup_interval_seconds = seconds,
+                _ => {
+                    tracing::warn!(
+                        %value,
+                        "ignoring an invalid RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS"
+                    )
+                }
+            }
+        }
 
         config
     }
@@ -275,6 +327,12 @@ impl AppState {
     async fn create_user(&self) -> Result<NewUser, ApiError> {
         let _guard = self.provision_lock.lock().await;
         self.users.create_user().await
+    }
+
+    /// Runs one expired-refresh-row cleanup pass. Normally called by the
+    /// gateway's background maintenance task.
+    pub async fn cleanup_expired_sessions(&self) -> Result<u64, ApiError> {
+        self.users.cleanup_expired_sessions().await
     }
 }
 
@@ -413,6 +471,7 @@ impl RunError {
         match self.code.as_str() {
             "spawn_failed" | "io_error" => StatusCode::INTERNAL_SERVER_ERROR,
             "needs_input" => StatusCode::UNPROCESSABLE_ENTITY,
+            "turn_timeout" => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::BAD_GATEWAY,
         }
     }
@@ -668,7 +727,78 @@ async fn chat_stream(
         .into_response())
 }
 
-/// Drops the agent child to the user's uid and gid before it is executed.
+/// Clears the inherited environment, then restores only the non-secret runtime
+/// settings an agent needs. The PostgreSQL and Redis URLs stay in the gateway.
+fn configure_agent_environment(command: &mut Command) {
+    command.env_clear();
+    for &name in AGENT_ENV_PASSTHROUGH.iter().chain(AGENT_ENV_MODEL.iter()) {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    if std::env::var_os("PATH").is_none() {
+        command.env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        );
+    }
+}
+
+/// A process group created by the agent's `pre_exec` hook. Dropping the guard
+/// kills whatever remains in the group, including after an unclean exit. Shell
+/// tools start their own sessions, so a graceful shutdown must first let rig
+/// stop those through its process ledger.
+#[cfg(unix)]
+struct ProcessGroup {
+    pgid: i32,
+}
+
+#[cfg(unix)]
+impl ProcessGroup {
+    fn for_child(child: &tokio::process::Child) -> Option<Self> {
+        let id = child.id()?;
+        let pgid = i32::try_from(id).ok()?;
+        if pgid <= 0 {
+            return None;
+        }
+        Some(Self { pgid })
+    }
+
+    fn kill(&self) {
+        // SAFETY: `pgid` is the positive id of a process group created by
+        // `setpgid(0, 0)` in the child. A negative pid addresses that group.
+        let result = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                tracing::debug!(%error, pgid = self.pgid, "could not kill agent process group");
+            }
+        }
+    }
+
+    fn terminate(&self) {
+        // SAFETY: `pgid` is the positive id of a process group created by
+        // `setpgid(0, 0)` in the child. A negative pid addresses that group.
+        let result = unsafe { libc::kill(-self.pgid, libc::SIGTERM) };
+        if result != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                tracing::debug!(%error, pgid = self.pgid, "could not terminate agent process group");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Drops the agent child to the user's uid and gid before it is executed. It
+/// also starts a new process group so the gateway can signal the agent
+/// separately from its shell tools, which use their own sessions.
 fn drop_as_user(command: &mut Command, uid: u32) {
     #[cfg(unix)]
     {
@@ -685,6 +815,9 @@ fn drop_as_user(command: &mut Command, uid: u32) {
                 if libc::setuid(uid) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -693,8 +826,8 @@ fn drop_as_user(command: &mut Command, uid: u32) {
     let _ = (command, uid);
 }
 
-/// Runs one turn in a fresh `rig --json` process and forwards its stream when
-/// `events` is given.
+/// Runs one turn with a hard deadline covering process startup, all tool calls,
+/// and waiting for the agent to exit.
 async fn run_turn(
     config: &Config,
     users: &UserStore,
@@ -702,8 +835,23 @@ async fn run_turn(
     request: &ChatRequest,
     events: Option<mpsc::UnboundedSender<GatewayEvent>>,
 ) -> Result<Turn, RunError> {
+    run_turn_inner(config, users, user, request, events).await
+}
+
+/// Runs one turn in a fresh `rig --json` process and forwards its stream when
+/// `events` is given.
+async fn run_turn_inner(
+    config: &Config,
+    users: &UserStore,
+    user: &UserRecord,
+    request: &ChatRequest,
+    events: Option<mpsc::UnboundedSender<GatewayEvent>>,
+) -> Result<Turn, RunError> {
+    let limit = Duration::from_secs(config.turn_timeout_seconds);
+    let deadline = tokio::time::Instant::now() + limit;
     let paths = users.paths(user);
     let mut command = Command::new(&config.rig_bin);
+    configure_agent_environment(&mut command);
     command
         .arg("--json")
         .arg("--model")
@@ -719,7 +867,6 @@ async fn run_turn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    command.env_remove("RIG_SESSION").env_remove("RIG_START");
     drop_as_user(&mut command, user.uid);
     if let Some(session) = &request.session {
         command.env("RIG_SESSION", session);
@@ -731,6 +878,7 @@ async fn run_turn(
             format!("could not start `{}`: {error}", config.rig_bin),
         )
     })?;
+    let process_group = ProcessGroup::for_child(&child);
     let Some(mut stdin) = child.stdin.take() else {
         return Err(RunError::new("spawn_failed", "rig stdin was not piped"));
     };
@@ -741,12 +889,14 @@ async fn run_turn(
         return Err(RunError::new("spawn_failed", "rig stderr was not piped"));
     };
 
-    let stderr_task = tokio::spawn(drain_stderr(stderr));
+    let mut stderr_task = tokio::spawn(drain_stderr(stderr));
 
     if let Err(error) = send_request(&mut stdin, &request.text).await {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        let _ = stderr_task.await;
+        if let Some(group) = &process_group {
+            group.kill();
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        stderr_task.abort();
         return Err(RunError::new(
             "io_error",
             format!("could not send the message to rig: {error}"),
@@ -759,13 +909,18 @@ async fn run_turn(
     let mut result: Option<Result<Turn, RunError>> = None;
     let mut client_closed = false;
     let mut read_error: Option<std::io::Error> = None;
+    let mut timed_out = false;
 
     loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) => {
+        let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
                 read_error = Some(error);
+                break;
+            }
+            Err(_) => {
+                timed_out = true;
                 break;
             }
         };
@@ -899,10 +1054,18 @@ async fn run_turn(
 
     drop(lines);
     drop(stdin);
-    if client_closed {
-        let _ = child.kill().await;
+    let shutdown_requested = timed_out || client_closed;
+    if shutdown_requested {
+        if let Some(group) = &process_group {
+            group.terminate();
+        }
     }
-    let wait = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    let wait_limit = if shutdown_requested {
+        TURN_SHUTDOWN_GRACE
+    } else {
+        Duration::from_secs(10)
+    };
+    let wait = tokio::time::timeout(wait_limit, child.wait()).await;
     let exit_status = match wait {
         Ok(Ok(status)) => Some(status),
         Ok(Err(error)) => {
@@ -910,17 +1073,44 @@ async fn run_turn(
             None
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            tracing::warn!("rig did not exit after its turn; killed it");
+            if let Some(group) = &process_group {
+                group.kill();
+            }
+            if let Err(error) = tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
+                tracing::warn!(%error, "rig did not exit after its turn; killed it");
+            } else {
+                tracing::warn!("rig did not exit after its turn; killed its process group");
+            }
             None
         }
     };
-    let stderr_text = match stderr_task.await {
-        Ok(text) => text,
-        Err(_) => String::new(),
+    if shutdown_requested {
+        if let Some(group) = &process_group {
+            group.kill();
+        }
+    }
+    let stderr_text = match tokio::time::timeout(Duration::from_secs(5), &mut stderr_task).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            if let Some(group) = &process_group {
+                group.kill();
+            }
+            stderr_task.abort();
+            tracing::warn!("rig left a descendant holding stderr open; killed its process group");
+            String::new()
+        }
     };
 
+    if timed_out {
+        return Err(RunError::new(
+            "turn_timeout",
+            format!(
+                "rig did not finish the turn within {} seconds",
+                config.turn_timeout_seconds
+            ),
+        ));
+    }
     if client_closed {
         return Err(RunError::new(
             "client_closed",

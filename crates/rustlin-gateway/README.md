@@ -77,8 +77,12 @@ curl -sS -X POST http://127.0.0.1:8787/api/auth/refresh \
   refresh 继承同一 `family_id`。**普通刷新后旧 access 仍可用到自己的 TTL**（或该 family 被撤销）。
 - 旧 refresh 再次出现（重放）视作凭据泄露：整个 family 的全部 refresh 行被撤销，同时在 Redis
   写 `rustlin:revoked-family:<family_id>` 标记，**该 family 的所有 access 立即返回 401**。已经
-  成功换出的新 refresh 也一样失效。客户端应把并发 401 的刷新合并成一次（single-flight），
-  不要同时用同一 refresh 发两次请求。
+  成功换出的新 refresh 也一样失效。同一 family 的 refresh/logout 在 PostgreSQL 事务内用
+  advisory lock 串行化，所以并发换票与注销也不会同时成功；客户端仍应把并发 401 的刷新合并成
+  一次（single-flight），不要同时用同一 refresh 发两次请求。
+- access 校验以 PostgreSQL 为准：Redis 查到令牌后，还会确认用户仍存在且其 family 有一条
+  未撤销、未过期的 refresh 行。Redis 里残留的 access key 或缺失的 revoked-family 标记都不能
+  绕过数据库状态；注销/重放会同时撤销数据库行并立即封掉该 family 的 access。
 - access 到期返回 `401 invalid_token`。不要因此删掉 refresh；用 `/api/auth/refresh` 换新对后
   重试原请求一次。只有 refresh 也失败才回到注册。
 - 注销：`POST /api/auth/logout`，body `{"refresh_token":"rlr_…"}`，不需要 access。
@@ -86,6 +90,8 @@ curl -sS -X POST http://127.0.0.1:8787/api/auth/refresh \
   注销立即撤销该 family 的 refresh 与 access。
 - Redis/PostgreSQL 暂时不可用时，认证与 `/healthz` 返回 **`503 auth_unavailable`**，**不是
   `401`**；客户端应退避重试，不能因此删除本地 token 或登出。已有的 access 即使未到期也会遇到 503。
+- 过期的 refresh 行保留 7 天用于重放检测，之后由后台任务按
+  `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS`（默认 3600 秒）清理；有效会话不受影响。
 
 ## 接口
 
@@ -144,7 +150,9 @@ id 会新建一个空会话。`text` 也可以写成 `message` 或 `prompt`。�
 
 `first_token_ms` 是从 rig 的 `turn_start` 事件到首个模型文本事件的毫秒数。错误示例：
 `401 missing_token`（没带 Authorization）、`401 invalid_token`（无效/过期/已撤销 access）、
-`400 empty_text`、`400 invalid_session`、`503 auth_unavailable`；模型不可用等运行失败为 5xx。
+`400 empty_text`、`400 invalid_session`、`401 invalid_token`、`503 auth_unavailable`、
+`504 turn_timeout`；模型不可用等运行失败为 5xx。完整一轮（含工具）默认最多 1800 秒，由
+`RUSTLIN_TURN_TIMEOUT_SECONDS` 控制；超时后网关先让 rig 正常停止并清理工具进程，再返回此错误。
 
 ### `POST /api/chat/stream`
 
@@ -159,7 +167,9 @@ id 会新建一个空会话。`text` 也可以写成 `message` 或 `prompt`。�
 
 发生错误时流以 `error` 结束。浏览器可以用 `fetch()` 读响应体，或用支持 POST 的 SSE 库（原生
 `EventSource` 只支持 GET）。模型调用工具前后输出的文字会作为 `text` 发出；网关自己不生成
-“稍等一下”之类的占位语，也不转发工具事件。客户端断开后网关会杀掉该请求的 agent 进程。
+“稍等一下”之类的占位语，也不转发工具事件。客户端断开后 gateway 会向该请求的 agent 发
+SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮达到时限时 JSON 接口返回
+`504 turn_timeout`；SSE 会发 `error`（`code:"turn_timeout"`）并结束，不发送 `done`。
 
 ### CORS
 
@@ -181,6 +191,15 @@ id 会新建一个空会话。`text` 也可以写成 `message` 或 `prompt`。�
   `setgroups(0, NULL) → setgid(uid) → setuid(uid)`，cwd 是该用户 workspace，`RIG_HOME` 是该用户
   righome，`HOME`/`USER` 也相应设置。read/edit/write/shell 都以这个 UID 运行，因此另一个用户的
   700 目录不可读，猜中别人的 session id 也拿不到会话。
+- **环境**：agent 以清空后的环境启动，只透传
+  `PATH`/`LANG`/`LC_ALL`/`LC_CTYPE`/`TZ`/`RUST_LOG`/`RIG_SOURCE`/`SSL_CERT_FILE`/`SSL_CERT_DIR`
+  和模型端点凭据 `OPENAI_BASE_URL`/`OPENAI_API_KEY`，再设置每个请求的 `RIG_HOME`/`HOME`/`USER`/
+  `LOGNAME`/`RUSTLIN_USER_ID`。它不会继承 `DATABASE_URL`、`REDIS_URL` 等带密码的
+  网关凭据，所以即使使用 shell 工具也拿不到数据库或 Redis 的访问串。
+- **资源与超时清理**：每轮受 `RUSTLIN_TURN_TIMEOUT_SECONDS`（默认 1800）限制；超时或 SSE
+  客户端断开时，网关向 rig 发 SIGTERM，让它通过进程 ledger 停止持有独立 session 的 shell
+  工具组，最多等 10 秒再 SIGKILL；之后释放每用户和全局并发名额。不能只杀 rig 的进程组，因为
+  shell 工具会把命令放到自己的 session。
 - **二进制**：直接执行已编译的 `/righome/bin/good`，不是每次重新 cargo 的
   `/rig/target/debug/rig` 启动器。`rustlin-gateway.sh` / Compose 已把 `RUSTLIN_RIG_BIN` 指向 good。
 - **并发（当前仅单网关进程有效）**：全局默认最多 8 个 agent（`RUSTLIN_MAX_CONCURRENCY`）；每用户
@@ -205,6 +224,8 @@ id 会新建一个空会话。`text` 也可以写成 `message` 或 `prompt`。�
 | `REDIS_URL` | 无（必填） | Redis URL，例如 `redis://:…@rustlin-redis:6379/0`。缺失时启动失败 `redis_url_missing` |
 | `RUSTLIN_ACCESS_TTL_SECONDS` | `1800` | access token 和 Redis access key 的 TTL（秒，>0） |
 | `RUSTLIN_REFRESH_TTL_SECONDS` | `2592000` | refresh token 的 TTL（秒，>0，也用于 Redis revoked-family 标记的过期上限） |
+| `RUSTLIN_TURN_TIMEOUT_SECONDS` | `1800` | 一轮完整 agent 调用（含工具）的时限（秒，>0）；超时返回/发送 `turn_timeout` |
+| `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS` | `3600` | 后台清理早于过期超过 7 天的 refresh 行的间隔（秒，>0） |
 | `RUSTLIN_GATEWAY_ADDR` | `0.0.0.0:8787` | 监听地址（`main.rs` 读取） |
 | `RUSTLIN_RIG_BIN` | `rig` | agent 二进制；Compose 里设 `/righome/bin/good`，旧 launcher 不再使用 |
 | `RUSTLIN_RIG_MODEL` | `openai/RadixArk/Qwen4-35B-A3B-NVFP4` | 传给 agent 的 `--model` |
@@ -274,12 +295,15 @@ docker run --rm \
   rig-env:1.97.1 cargo build -p rustlin-gateway
 ```
 
-`cargo test -p rustlin-gateway` 当前有 **12** 个不依赖外部服务的单元测试：请求校验、默认值、
-Bearer 解析、token 前缀/唯一性/摘要、`record_from_row` 和 refresh 请求解析等。数据库/Redis
-相关的行为（登录颁发、轮换、重放整族撤销、过期、logout、503 恢复、跨用户 UID 隔离等）用一台
-真实部署做了 **181 项黑盒检查**（端到端脚本是部署验收工具，不在仓库里作为 cargo test 运行）。
-随后又由 DSH 子代理从干净基线独立验收，**304 项检查全部通过**（覆盖注册与令牌、刷新轮换、
-重放整族撤销、access/refresh 过期、会话与工具、跨用户隔离、PostgreSQL/Redis 故障恢复和清理）。
+`cargo test -p rustlin-gateway` 当前有 **14** 个不依赖外部服务的单元测试：请求校验、默认值、
+Bearer 解析、token 前缀/唯一性/摘要、`record_from_row`、refresh 请求解析、子进程环境白名单
+和超时错误映射等。数据库/Redis 相关的行为（登录颁发、轮换、重放整族撤销、过期、logout、503
+恢复、跨用户 UID 隔离等）用一台真实部署做了 **314 项黑盒检查**（端到端脚本是部署验收工具，
+不在仓库里作为 cargo test 运行）。其中包含超时/断连后独立 session 的 shell 工具进程清理、
+refresh 过期行保留与后台清理、同一 family 的并发 refresh/logout 等。
+随后由 DSH 子代理从干净基线独立复验：最终有效检查 **345/345 通过**；其中原始脚本的 2 个
+断言过严（rig 给 shell 自动注入的编辑器分页默认环境变量、以及 rig 会从工具子环境移除
+`RIG_SESSION` 的既有安全设计），经实际 agent 进程环境和补充探针 13 项确认均不是网关缺陷。
 
 ### 从旧单容器升级
 
