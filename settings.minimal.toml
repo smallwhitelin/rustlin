@@ -1,0 +1,30 @@
+# rustlin 的最小 agent 配置（通过网关 / --json / -p 运行）。
+#
+# 安装到 $RIG_HOME/settings.toml；本项目的 Docker 部署中就是
+# /righome/settings.toml（named volume `righome`）。
+#
+# 保留：
+#   - prompt / AGENTS.md / skills（技能）
+#   - models（模型连接）、sessions（会话与 -r 续聊）、compaction（长对话压缩）
+#   - coding_tools 的 read、edit、write、shell 四个工具
+#   - usage（用量）、login（登录/密钥）
+#   - print（-p 与 --json 的机器接口）
+# 关闭：终端 UI、traffic、欢迎语、活动动画、@ 附件、远程主机、交互命令、
+# reload/update/plugins 面板等用不到的部分。
+
+[plugins]
+# 整条分支关闭：rig-tui 的所有插件不会进入生成的 agent 工程；rig-plugins
+# 也不会被加入依赖。生成工程时会直接忽略它们，不编译对应 crate/feature。
+off = ["rig-tui", "rig-plugins"]
+
+disable = [
+    "rig_basics::activity::ActivityPlugin",
+    "rig_basics::activity::animation::WorkingAnimationPlugin",
+    "rig_basics::coding_tools::AttachPlugin",
+    "rig_basics::coding_tools::remote::RemoteHostsPlugin",
+    "rig_basics::reload::ReloadPlugin",
+    "rig_basics::reload::update::UpdatePlugin",
+    "rig_basics::reload::plugins::PluginsPlugin",
+    "rig_basics::BasicCommandsPlugin",
+    "rig_basics::welcome::WelcomePlugin",
+]

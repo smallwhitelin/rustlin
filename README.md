@@ -14,6 +14,8 @@
 | `crates/rig-core/src/catalog/models.json` | `openai` 供应商下新增模型条目 `RadixArk/Qwen4-35B-A3B-NVFP4`（Qwen4 35B A3B NVFP4，SGLang；context 1048576、output 65536、支持 tool_call）。 |
 | `README-DOCKER.md` | 新增 Docker 运行/重建的详细中文说明。 |
 | `README.md` | 本文件：rustlin 说明 + 上游 rig README。 |
+| `crates/rustlin-gateway`、`rustlin-gateway.sh` | 新增多用户 Axum HTTP/SSE 网关（`POST /api/users`、`/api/me`、`/api/chat`、`/api/chat/stream`、`/healthz`）：Bearer 鉴权、每用户 RIGHOME / workspace / Linux UID 隔离。 |
+| `settings.minimal.toml` | 新增最小 agent 配置：保留工具、skills 等核心能力，关闭 TUI 等附加功能，编译时不再引入 `rig-tui` / `rig-plugins`。 |
 
 ## 快速开始（Docker）
 
@@ -69,6 +71,46 @@ docker build -t rig-env:1.97.1 .
 > 卷里是编译缓存和 agent/会话数据，不要用 `docker volume rm` / `docker system prune --volumes` 清理。
 
 更多细节（手工进容器、构建日志、退出码）见 [README-DOCKER.md](README-DOCKER.md)。
+
+
+## Axum 网关（rustlin-gateway）
+
+`crates/rustlin-gateway` 是给前端用的多用户 Axum HTTP/SSE 网关（监听 8787）：
+
+- `POST /api/users`：分配 `user_id`、Linux UID 和一次性返回的 bearer token（服务器只存 SHA-256）。之后每个请求带 `Authorization: Bearer <token>`。
+- `GET /api/me`：返回当前用户身份。
+- `POST /api/me/rotate-token`：凭当前 token 换发新 token；旧 token 立即失效，账户、UID 和会话不变。
+- `POST /api/chat`：请求 `{"text":"…","session":"可选"}`，完成后返回 JSON（`ok`、`user_id`、`text`、`session`、`usage`、`first_token_ms`）。
+- `POST /api/chat/stream`：同一个请求体；SSE 依次发 `start`、`text`（`{"delta":"…"}`）、`done`，失败时发 `error`；`start` / `done` 里有 `user_id`。模型调用工具前后产生的文字会实时发出，网关不自己造占位语。
+- `GET /healthz`：健康检查。所有响应带 CORS 头，`OPTIONS` 预检返回 204。
+
+续接会话时，把上一次响应的 `session`（数字和短横线）填回请求即可；会话按用户隔离，不同用户恰好使用同一个 id 也只见自己的会话。省略 `session` 会新建会话并返回新 id。
+
+账户摘要首次认证时载入内存索引，之后一次认证只算 SHA-256 并查表，不再每个请求逐个读账户 JSON。管理员直接改 `/righome/users/.accounts/` 后要重启网关才会生效。
+
+每个用户的正本在 `/righome/users/<user_id>/`（`righome/`、`workspace/`，各自 UID 所有、0700）。网关以 root 创建目录并 chown，随后把每个 agent 子进程降权到该用户自己的 UID/GID（清除附加组）；工具（read/edit/write/shell）也在这个 UID 下运行。用户之间不能互读会话或工作区。网关直接调用 `/righome/bin/good`，不再走会重新 cargo 构建的 `/rig/target/debug/rig` 启动器。
+
+并发默认全网关 8 个 agent 进程、每用户 1 个（`RUSTLIN_MAX_CONCURRENCY` / `RUSTLIN_MAX_PER_USER`）；同一用户一次只跑一轮，新请求排队。`~/rustlin-gateway.sh start` 会构建并启动 `rustlin-gateway` 容器（`--restart unless-stopped`，8787 → 8787）；`stop`/`restart` 可管理旧容器，但只有 `start` 会重新读取脚本里的环境变量。环境变量、接口响应、隔离边界与安全限制详见 `crates/rustlin-gateway/README.md`。
+
+> 注册接口目前开放、没有管理员批量吊销或删除账户的接口，也没有限流；持有当前 token 可用 `POST /api/me/rotate-token` 轮换。HTTP 还没有 TLS；上公网前需要 HTTPS 终止和防火墙。不要把 8787 直接明文暴露。
+
+### 最小 agent 配置（settings.minimal.toml）
+
+`settings.minimal.toml` 是给网关使用的精简配置。安装到 RIG_HOME 后生效：
+
+```bash
+docker run --rm -v righome:/righome -v /home/zero/rig:/rig:ro rig-env:1.97.1 \
+  cp /rig/settings.minimal.toml /righome/settings.toml
+```
+
+- **保留**：`read` / `edit` / `write` / `shell` 工具，以及 `skills`、`agents_md`、模型、登录、会话、压缩、用量、打印。
+- **关闭**：终端界面整条 `rig-tui` 分支、`rig-plugins` 分支（含 traffic 记录）；`rig-basics` 里的 activity、attach / remote hosts、reload / update、`/plugins`、`/help` 命令和 welcome。
+- 生成工程 `/righome/project/Cargo.toml` 只依赖 `rig-harness` 和 `rig-basics`（不带 `tui` feature），不再引入 `rig-tui`、`rig-plugins`，因此那些代码和它们的依赖不参与编译。`rig-basics` 中的其他插件代码仍在同一 crate 内，只是在配置里关闭。
+- 配套的 `rig-run.sh` / `rustlin-gateway.sh` 以及网关默认 `RUSTLIN_RIG_TOOLS=read,edit,write,shell`；如要无工具，可显式设 `RUSTLIN_RIG_TOOLS=`。
+
+配置可用 `RIG_HOME=/righome ... rig plugin check --build` 验证。直接让下一次网关请求触发构建也可以；想提前编译，可在网关容器里运行 `/rig/target/debug/rig build`。删除 `/righome/settings.toml` 即可恢复默认的完整插件集。
+
+**实测**（同一台 aibox、同一 `rig-env:1.97.1`，空 `RIG_HOME` 全新构建，各测一次）：默认完整插件 858 秒（14m18s，cargo 报 14m13s），`/righome/target` 3.6G；最小配置 753 秒（12m33s，cargo 报 12m29s），target 3.1G。即时间约 -12%、target 约 -14%。编译大头是两者共用的依赖；`rig-tui` / `rig-plugins` 确实不再编译，但单次测速受机器负载影响，省时没有去掉的依赖占比那么显眼。
 
 ---
 

@@ -1,0 +1,32 @@
+[package]
+name = "rustlin-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "Axum HTTP/SSE gateway that exposes the rig agent to rustlin frontends."
+repository = "https://github.com/smallwhitelin/rustlin-server"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { workspace = true }
+futures = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
