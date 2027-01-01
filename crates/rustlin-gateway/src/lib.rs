@@ -8,7 +8,7 @@
 //! Configuration is read from `RUSTLIN_*` environment variables by
 //! [`Config::from_env`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
 
 mod users;
-pub use users::{NewUser, TokenPair, UserPaths, UserRecord, UserStore};
+pub use users::{NewUser, TokenPair, UserLease, UserPaths, UserRecord, UserStore};
 
 /// The model every run uses unless `RUSTLIN_RIG_MODEL` overrides it.
 pub const DEFAULT_MODEL: &str = "openai/RadixArk/Qwen4-35B-A3B-NVFP4";
@@ -37,8 +37,9 @@ pub const DEFAULT_MODEL: &str = "openai/RadixArk/Qwen4-35B-A3B-NVFP4";
 /// The listen address unless `RUSTLIN_GATEWAY_ADDR` overrides it.
 pub const DEFAULT_ADDR: &str = "0.0.0.0:8787";
 
-/// The number of concurrent rig runs unless `RUSTLIN_MAX_CONCURRENCY` overrides
-/// it.
+/// The number of concurrent rig runs allowed in one gateway process unless
+/// `RUSTLIN_MAX_CONCURRENCY` overrides it. The cluster total is this value
+/// multiplied by the number of gateway replicas.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
 
 /// The tools every run gets unless `RUSTLIN_RIG_TOOLS` overrides them.
@@ -109,7 +110,7 @@ pub struct Config {
     pub model: String,
     /// The value passed to `--tools`; empty disables all tools.
     pub tools: String,
-    /// The number of rig runs allowed at once.
+    /// The number of rig runs allowed at once in this gateway process.
     pub max_concurrency: usize,
     /// The root under which per-user state directories are created.
     pub users_dir: PathBuf,
@@ -121,7 +122,8 @@ pub struct Config {
     pub uid_base: u32,
     /// The maximum number of accounts that may be created.
     pub max_users: usize,
-    /// The number of requests one user may run at once.
+    /// The number of requests one user may run at once across all gateway
+    /// replicas.
     pub max_per_user: usize,
     /// PostgreSQL connection string for accounts and refresh sessions.
     pub database_url: String,
@@ -267,7 +269,6 @@ pub struct AppState {
     config: Arc<Config>,
     slots: Arc<Semaphore>,
     users: Arc<UserStore>,
-    user_slots: Arc<std::sync::Mutex<HashMap<String, Arc<Semaphore>>>>,
     provision_lock: Arc<AsyncMutex<()>>,
 }
 
@@ -280,7 +281,6 @@ impl AppState {
             config: Arc::new(config),
             slots: Arc::new(slots),
             users: Arc::new(users),
-            user_slots: Arc::new(std::sync::Mutex::new(HashMap::new())),
             provision_lock: Arc::new(AsyncMutex::new(())),
         })
     }
@@ -296,32 +296,20 @@ impl AppState {
         })
     }
 
-    fn user_semaphore(&self, user_id: &str) -> Result<Arc<Semaphore>, ApiError> {
-        let mut map = self.user_slots.lock().map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "gateway_state_error",
-                "the gateway's per-user limiter is unavailable",
-            )
-        })?;
-        let semaphore = map
-            .entry(user_id.to_owned())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.config.max_per_user)))
-            .clone();
-        Ok(semaphore)
-    }
-
     async fn acquire(
         &self,
         user_id: &str,
-    ) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), ApiError> {
-        let user_slot = self
-            .user_semaphore(user_id)?
-            .acquire_owned()
-            .await
-            .map_err(|_| shutting_down())?;
+    ) -> Result<(UserLease, OwnedSemaphorePermit), ApiError> {
+        let user_lease = self
+            .users
+            .acquire_user_lease(
+                user_id,
+                self.config.max_per_user,
+                Duration::from_secs(self.config.turn_timeout_seconds),
+            )
+            .await?;
         let global_slot = self.slots.clone().acquire_owned().await.map_err(|_| shutting_down())?;
-        Ok((user_slot, global_slot))
+        Ok((user_lease, global_slot))
     }
 
     async fn create_user(&self) -> Result<NewUser, ApiError> {
@@ -503,7 +491,15 @@ impl GatewayEvent {
 /// Reports readiness only while PostgreSQL and Redis both answer.
 async fn health(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     state.users.ready().await?;
-    Ok(Json(json!({ "ok": true })))
+    Ok(Json(json!({ "ok": true, "instance": instance_id() })))
+}
+
+/// Identifies which gateway replica answered a request. Docker supplies
+/// `HOSTNAME`; an explicit `RUSTLIN_INSTANCE_ID` is useful elsewhere.
+fn instance_id() -> String {
+    std::env::var("RUSTLIN_INSTANCE_ID")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".to_owned())
 }
 
 /// Lets browser clients call the gateway from any origin. Authentication uses
@@ -612,6 +608,7 @@ async fn me(
         "uid": user.uid,
         "created_at": user.created_at,
         "max_per_user": state.config.max_per_user,
+        "instance": instance_id(),
     })))
 }
 

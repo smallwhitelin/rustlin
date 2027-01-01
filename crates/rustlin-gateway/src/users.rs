@@ -21,6 +21,16 @@ const STORE_TIMEOUT: Duration = Duration::from_secs(3);
 const ADVISORY_LOCK_KEY: i64 = 2_626_021_004;
 /// Keep expired refresh rows for a short forensic window before pruning them.
 const REFRESH_ROW_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// How long a replica owns a per-user execution slot without renewing it.
+const USER_LEASE_TTL_MS: u64 = 60_000;
+/// How often the holder renews its execution slot while a turn is running.
+const USER_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(15);
+/// How often a queued request checks for a free user execution slot.
+const USER_LEASE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Deletes only the lease owned by the given random token.
+const RELEASE_USER_LEASE_SCRIPT: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end";
+/// Extends a lease only while it is still owned by the same token.
+const RENEW_USER_LEASE_SCRIPT: &str = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end";
 
 /// A stored account. Credentials themselves are never written to Postgres.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -51,6 +61,42 @@ pub struct NewUser {
 pub struct UserPaths {
     pub righome: PathBuf,
     pub workspace: PathBuf,
+}
+
+/// A Redis-backed lease on one of a user's concurrent execution slots.
+///
+/// The lease is renewed while it is held. Dropping it schedules the
+/// compare-and-delete release; if the process dies, the lease expires by
+/// itself after [`USER_LEASE_TTL_MS`] milliseconds.
+pub struct UserLease {
+    redis: ConnectionManager,
+    key: String,
+    token: String,
+    renew: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for UserLease {
+    fn drop(&mut self) {
+        if let Some(renew) = self.renew.take() {
+            renew.abort();
+        }
+        let redis = self.redis.clone();
+        let key = self.key.clone();
+        let token = self.token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut command = redis::cmd("EVAL");
+                command
+                    .arg(RELEASE_USER_LEASE_SCRIPT)
+                    .arg(1)
+                    .arg(&key)
+                    .arg(&token);
+                if let Err(error) = run_redis_command::<i64>(&redis, &mut command).await {
+                    tracing::warn!(%error, "could not release a user execution lease");
+                }
+            });
+        }
+    }
 }
 
 /// Manages PostgreSQL accounts and refresh sessions, Redis access tokens, and
@@ -200,6 +246,57 @@ impl UserStore {
             return Err(store_unavailable());
         }
         Ok(())
+    }
+
+    /// Acquires one of `slots` cluster-wide execution slots for `user_id`.
+    ///
+    /// Every gateway replica calls the same Redis keys, so this is the
+    /// cross-process replacement for a process-local semaphore. While no slot
+    /// is free the request polls until `wait` elapses and then receives a
+    /// `429 user_busy` response.
+    pub async fn acquire_user_lease(
+        &self,
+        user_id: &str,
+        slots: usize,
+        wait: Duration,
+    ) -> Result<UserLease, ApiError> {
+        let slots = slots.max(1);
+        let deadline = tokio::time::Instant::now() + wait;
+        let token = new_token("rll_")?;
+        loop {
+            for index in 0..slots {
+                let key = user_slot_key(user_id, index);
+                let mut command = redis::cmd("SET");
+                command
+                    .arg(&key)
+                    .arg(&token)
+                    .arg("NX")
+                    .arg("PX")
+                    .arg(USER_LEASE_TTL_MS);
+                let stored: Option<String> = self.redis_query(&mut command).await?;
+                if stored.is_some() {
+                    let renew = spawn_user_lease_renewal(
+                        self.redis.clone(),
+                        key.clone(),
+                        token.clone(),
+                    );
+                    return Ok(UserLease {
+                        redis: self.redis.clone(),
+                        key,
+                        token,
+                        renew: Some(renew),
+                    });
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "user_busy",
+                    "another request for this user is still running; retry later",
+                ));
+            }
+            tokio::time::sleep(USER_LEASE_POLL_INTERVAL).await;
+        }
     }
 
     /// Finds the account attached to a live access token.
@@ -617,14 +714,7 @@ impl UserStore {
         &self,
         command: &mut redis::Cmd,
     ) -> Result<T, ApiError> {
-        let mut connection = self.redis.clone();
-        match tokio::time::timeout(STORE_TIMEOUT, command.query_async(&mut connection)).await {
-            Ok(result) => result.map_err(redis_error),
-            Err(_) => {
-                tracing::error!("redis authentication command timed out");
-                Err(store_unavailable())
-            }
-        }
+        run_redis_command(&self.redis, command).await
     }
 
     fn ensure_root(&self) -> Result<(), ApiError> {
@@ -632,6 +722,54 @@ impl UserStore {
         set_io_mode(&self.root, 0o711).map_err(|error| store_error("set directory permissions", error))?;
         Ok(())
     }
+}
+
+/// Runs one Redis command with the shared store-failure timeout policy.
+async fn run_redis_command<T: redis::FromRedisValue>(
+    redis: &ConnectionManager,
+    command: &mut redis::Cmd,
+) -> Result<T, ApiError> {
+    let mut connection = redis.clone();
+    match tokio::time::timeout(STORE_TIMEOUT, command.query_async(&mut connection)).await {
+        Ok(result) => result.map_err(redis_error),
+        Err(_) => {
+            tracing::error!("redis command timed out");
+            Err(store_unavailable())
+        }
+    }
+}
+
+/// Renews a held execution slot until the holder is dropped or loses the key.
+fn spawn_user_lease_renewal(
+    redis: ConnectionManager,
+    key: String,
+    token: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(USER_LEASE_RENEW_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let mut command = redis::cmd("EVAL");
+            command
+                .arg(RENEW_USER_LEASE_SCRIPT)
+                .arg(1)
+                .arg(&key)
+                .arg(&token)
+                .arg(USER_LEASE_TTL_MS);
+            match run_redis_command::<i64>(&redis, &mut command).await {
+                Ok(1) => {}
+                Ok(_) => {
+                    tracing::warn!("a user execution lease was lost; it is no longer renewed");
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not renew a user execution lease");
+                }
+            }
+        }
+    })
 }
 
 /// Serializes refresh/logout operations for one token family. The lock is held
@@ -733,6 +871,10 @@ fn access_key(token_hash: &str) -> String {
 
 fn revoked_family_key(family_id: &str) -> String {
     format!("rustlin:revoked-family:{family_id}")
+}
+
+fn user_slot_key(user_id: &str, index: usize) -> String {
+    format!("rustlin:user-slot:{user_id}:{index}")
 }
 
 pub(crate) fn record_from_row(row: (String, i64, i64)) -> Option<UserRecord> {

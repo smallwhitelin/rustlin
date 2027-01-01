@@ -5,9 +5,11 @@
 `/api/me`、`/api/chat`、`/api/chat/stream`；access 过期后用 refresh token 换一对新 token。
 每个用户有独立的 `RIGHOME`、工作目录、Linux UID 和会话，agent 的 shell 工具也以该 UID 运行。
 
-网关是三个 Docker Compose 服务之一：短期凭据放 Redis，账户和长期 refresh 会话放
-PostgreSQL，用户工作文件在 `righome` 卷。开发说明和实测结果也见仓库根目录的
-`README-DOCKER.md` 与 `README.md`。
+网关在 Docker Compose 栈里以多个无状态副本运行（默认 2 个），由自带的 `rustlin-proxy`
+TCP 负载均衡接收 8787 并分发。短期凭据和跨副本的每用户执行锁放 Redis，账户和长期 refresh
+会话放 PostgreSQL，用户工作文件在独立共享卷 `rustlin-users`（挂载到每个副本的
+`/righome/users`）；模板、工具和构建产物仍在 `righome` 卷。开发说明和实测结果也见仓库
+根目录的 `README-DOCKER.md` 与 `README.md`。
 
 ## 快速开始（Compose）
 
@@ -19,12 +21,14 @@ cp .env.example .env
 # 在 .env 里把 POSTGRES_PASSWORD 和 REDIS_PASSWORD 改成两个独立随机值，例如 openssl rand -hex 32
 chmod 600 .env
 
-~/rustlin-gateway.sh start   # 增量编译网关，启动/更新三个服务并等待 healthy
+~/rustlin-gateway.sh start   # 增量编译 gateway 和 proxy，启动/更新整个栈并等待 healthy
 ```
 
-`start` 会先构建 `/rig/target/debug/rustlin-gateway`，再 `docker compose up -d --wait`，最后
-重启网关让绑定目录里刚构建的二进制生效并等待健康检查通过。重复执行是安全的。`.env` 不进 git；
-`.env.example` 只有占位符。
+`start` 会先执行 `cargo build -p rustlin-gateway`（同时产出 `rustlin-gateway` 和
+`rustlin-proxy` 两个二进制），再 `docker compose up -d --wait`，最后重启全部网关副本和 proxy
+让绑定目录里刚构建的二进制生效，并等待健康检查通过。默认 2 个副本，可用
+`~/rustlin-gateway.sh scale N` 修改（N 为 1–64，会写回 `.env` 的
+`RUSTLIN_GATEWAY_REPLICAS`）。重复执行是安全的。`.env` 不进 git；`.env.example` 只有占位符。
 
 ```bash
 # 1. 分配一个用户
@@ -101,8 +105,10 @@ curl -sS -X POST http://127.0.0.1:8787/api/auth/refresh \
 
 ### `GET /healthz`
 
-公开。依次对 PostgreSQL 执行 `SELECT 1`、对 Redis `PING`，两者都正常才返回 `200 {"ok":true}`；
-任一个不可用返回 `503 auth_unavailable`。Compose 的 gateway healthcheck 调用此端点。
+公开。依次对 PostgreSQL 执行 `SELECT 1`、对 Redis `PING`，两者都正常才返回
+`200 {"ok":true,"instance":"<实例标识>"}`；任一个不可用返回 `503 auth_unavailable`。
+实例标识取 `RUSTLIN_INSTANCE_ID`，没有时取容器的 `HOSTNAME`，都没有时为 `unknown`，可用来
+观察负载均衡实际命中了哪些副本。Compose 的 gateway 和 proxy healthcheck 都调用此端点。
 
 ### `POST /api/users`
 
@@ -112,7 +118,8 @@ curl -sS -X POST http://127.0.0.1:8787/api/auth/refresh \
 
 ### `GET /api/me`
 
-返回当前 access 对应的 `user_id`、`uid`、`created_at` 和 `max_per_user`。
+返回当前 access 对应的 `user_id`、`uid`、`created_at`、`max_per_user` 和响应请求的
+`instance`。
 
 ### `POST /api/auth/refresh`
 
@@ -202,10 +209,15 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
   shell 工具会把命令放到自己的 session。
 - **二进制**：直接执行已编译的 `/righome/bin/good`，不是每次重新 cargo 的
   `/rig/target/debug/rig` 启动器。`rustlin-gateway.sh` / Compose 已把 `RUSTLIN_RIG_BIN` 指向 good。
-- **并发（当前仅单网关进程有效）**：全局默认最多 8 个 agent（`RUSTLIN_MAX_CONCURRENCY`）；每用户
-  默认最多 1 个（`RUSTLIN_MAX_PER_USER=1`），同一用户新请求排队。调大每用户并发会让多个进程
-  共享同一 RIGHOME，需要自行处理会话/文件一致性。许可信号量在进程内；以后运行多个网关副本时，
-  需要改用 Redis 做每用户分布式锁/配额，不能把这个限制原样当作集群保证。
+- **并发（跨网关副本有效）**：`RUSTLIN_MAX_CONCURRENCY`（默认 8）是**每个 gateway 进程**同时
+  运行的 agent 上限，由进程内信号量控制；N 个副本合计最多 N×8，集群上限随副本数线性增加。
+  `RUSTLIN_MAX_PER_USER`（默认 1）由 Redis lease 跨所有副本生效：执行前依次尝试
+  `rustlin:user-slot:{user_id}:{index}`（index 从 0 到上限-1）的 `SET NX PX 60000`；持有期间
+  每 15 秒用 compare-and-pexpire 续租，结束或超时用 compare-and-delete 释放。所有槽都占用时每
+  100ms 重试，直到等待满 `RUSTLIN_TURN_TIMEOUT_SECONDS` 后返回 `429 user_busy`。正常退出立即
+  释放，副本崩溃时租约最迟 60 秒过期。这个 TTL 租约不是 fencing token：若持有者被暂停超过 60
+  秒或与 Redis 断连超过租期，可能出现短暂的同用户重叠，因此不要把每用户并发调到大于 1 还让
+  多个进程共享同一 RIGHOME；那需要自行处理会话/文件一致性。
 - **账户管理**：账户在 PostgreSQL（`users`、`refresh_sessions` 启动时自动 `CREATE IF NOT EXISTS`）。
   删除测试或注销账户需同时清理数据库和目录，例如
   `DELETE FROM users WHERE user_id='…'`（refresh 级联删除）、`rm -rf /righome/users/<user_id>`，
@@ -213,8 +225,42 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
   key 来代替正常 refresh/logout。旧的 `.accounts/*.json` 文件账户机制已移除，本版不自动迁移旧账户。
 - **限制**：`POST /api/users` 是开放注册，没有邮箱验证、管理员审批或注册限流；没有手机号/密码
   登录或找回入口；没有管理员批量吊销。HTTP 还没有 TLS，上公网前必须有 HTTPS 终止、注册/请求
-  限速和防火墙。只支持单网关/单机存储：`righome` 卷和用户目录是本地共享卷，扩容多副本/跨机前
-  需另行设计共享存储、调度和把并发锁移到 Redis。不要把 PostgreSQL/Redis 端口发布到公网。
+  限速和防火墙。不要把 PostgreSQL/Redis 端口发布到公网。单机多副本已实现并实测；跨机器的
+  边界和所需条件见下面的「横向扩容」。
+
+## 横向扩容
+
+**已实现并实测的是同一台 Docker 主机上的多副本**：`rustlin-gateway` 默认 2 个副本（无固定
+容器名、不直接发布端口），`rustlin-proxy` 是唯一发布 8787 的入口。它把每个入站 TCP 连接
+round-robin 分给 `rustlin-gateway` DNS 返回的副本；每 2 秒重新解析，连接某副本失败会依次尝试
+其它地址；连上后字节双向透传（SSE 可用），已建立的连接不会在请求中途重试或改道。代理只支持
+一个上游主机名解析出多个地址，不做健康检查摘除、TLS 终止或动态扩容 API——用
+`~/rustlin-gateway.sh scale N` 改副本数，脚本等待所有副本和新代理 healthy 再返回。
+
+扩容时副本之间不共享进程内状态：token 与撤销在 Redis/PostgreSQL，每用户并发 lease 在 Redis，
+每用户目录在挂到所有副本的同一 `rustlin-users` 卷，历史会话文件也在这个卷里。因此任意副本都能
+续接同一个 session，重新扩缩容/重启某个副本不需要迁移会话。`RUSTLIN_MAX_CONCURRENCY` 按副本
+计数；要增加一台主机的吞吐，增大 `RUSTLIN_MAX_CONCURRENCY` 或 `scale N` 到宿主机 CPU/内存允许
+的数量（默认镜像仍是调试构建，生产前请压测并改用合适的发布构建）。
+
+**真正跨机器还需满足以下条件，当前 Compose 默认没有自动完成也没有跨机实测**：
+
+1. 所有 gateway 指向同一套 PostgreSQL 和 Redis（不是每台机器一份本地 Compose 依赖）；
+   数据库/Redis 必须有各主机可达的地址、凭据和网络隔离。
+2. 每个主机上的 `/righome/users` 必须是同一份支持 POSIX 权限/锁语义的共享文件系统（如
+   NFS/CephFS）；当前 Compose 的 `rustlin-users` 是宿主本地 named volume，只属于本机。还要准备
+   相同的模板和 `/righome/bin/good`（`righome` 的模板/二进制也需共享或同步）。所有主机上
+   分配的数值 UID/GID 必须一致，文件系统要保留 0700 所有者和 chown。
+3. 所有副本使用同一网关版本和配置，并在它们前面放能发现所有 gateway 地址的负载均衡/TCP 代理
+   （自带 proxy 只解析一个主机名；外部可用 DNS round-robin 或多个 A/AAAA 记录，或换成支持
+   多后端的代理）。不要同时让两个入口抢同一个宿主机端口。
+4. 单机 Compose 的 `rustlin-postgres`/`rustlin-redis` 服务名只在 project 私有网络内有效；
+   多机时需用等价的共享端点/overlay 网络/编排覆盖 Compose 连接参数。容器仍须以 root 才能
+   chown 和降权，不要把 Docker socket 或宿主目录挂进不可信用户。
+
+因此目前“加硬件”可以做在同机上（CPU/内存 + `scale N`/`RUSTLIN_MAX_CONCURRENCY`），已经实测
+2→3→2 扩容、跨副本互斥和故障恢复；跨机扩容是这套共享状态/锁设计支持的下一步，但不等于
+复制一份 Compose 到另一台机器就能工作。
 
 ## 环境变量
 
@@ -226,12 +272,14 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
 | `RUSTLIN_REFRESH_TTL_SECONDS` | `2592000` | refresh token 的 TTL（秒，>0，也用于 Redis revoked-family 标记的过期上限） |
 | `RUSTLIN_TURN_TIMEOUT_SECONDS` | `1800` | 一轮完整 agent 调用（含工具）的时限（秒，>0）；超时返回/发送 `turn_timeout` |
 | `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS` | `3600` | 后台清理早于过期超过 7 天的 refresh 行的间隔（秒，>0） |
-| `RUSTLIN_GATEWAY_ADDR` | `0.0.0.0:8787` | 监听地址（`main.rs` 读取） |
+| `RUSTLIN_GATEWAY_ADDR` | `0.0.0.0:8787` | 监听地址（`main.rs` 读取；Compose 中每个副本监听 8787） |
+| `RUSTLIN_INSTANCE_ID` | 容器的 `HOSTNAME` | 可选的实例名，出现在 `/healthz` 和 `/api/me` 的 `instance` 字段 |
+| `RUSTLIN_GATEWAY_REPLICAS` | `2` | Compose/脚本读取的 gateway 副本数；`scale 1..64` 会持久化到 `.env` |
 | `RUSTLIN_RIG_BIN` | `rig` | agent 二进制；Compose 里设 `/righome/bin/good`，旧 launcher 不再使用 |
 | `RUSTLIN_RIG_MODEL` | `openai/RadixArk/Qwen4-35B-A3B-NVFP4` | 传给 agent 的 `--model` |
 | `RUSTLIN_RIG_TOOLS` | `read,edit,write,shell` | 传给 agent 的 `--tools=<值>`；空字符串关闭工具 |
-| `RUSTLIN_MAX_CONCURRENCY` | `8` | 整个网关同时运行的 agent 进程上限，超出排队 |
-| `RUSTLIN_MAX_PER_USER` | `1` | 每用户同时运行的 agent 进程上限，超出排队 |
+| `RUSTLIN_MAX_CONCURRENCY` | `8` | 每个 gateway 进程同时运行的 agent 进程上限（进程内信号量）；N 副本合计上限为 N×该值 |
+| `RUSTLIN_MAX_PER_USER` | `1` | 每用户跨所有 gateway 副本的并发轮数上限（Redis lease）；超出时轮询等待 |
 | `RUSTLIN_USERS_DIR` | `/righome/users` | 每用户状态根目录；须在可写卷上并仅由网关 root 使用 |
 | `RUSTLIN_SETTINGS_TEMPLATE` | `/righome/settings.toml` | 新用户 settings 模板（必须存在） |
 | `RUSTLIN_SKILLS_TEMPLATE` | `/righome/skills` | 新用户 skills 模板目录（存在则复制） |
@@ -244,42 +292,62 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
 容器还有模板用的 `RIG_HOME=/righome`、`RIG_SOURCE=/rig`；子进程逐请求的 `RIG_HOME` 被覆盖成
 各用户目录。
 
-## Compose 部署（Redis + PostgreSQL + gateway）
+`rustlin-proxy` 这个独立二进制读 `RUSTLIN_PROXY_LISTEN`（默认 `0.0.0.0:8787`）和
+`RUSTLIN_PROXY_UPSTREAM`（默认 `rustlin-gateway:8787`）；当前 Compose 固定设置这两个值，不要求
+改 `.env`。
+
+## Compose 部署（gateway 副本 + proxy + PostgreSQL + Redis）
 
 仓库根目录：
 
-- `compose.yaml`：三服务 `rustlin-gateway`、`rustlin-postgres`、`rustlin-redis`，同一私有
-  compose 网络 `rustlin_default`。只有 gateway 发布 `${RUSTLIN_GATEWAY_PORT:-8787}:8787`。
-  PostgreSQL 的 5432 和 Redis 的 6379 只在网络内，不写 `ports`。
+- `compose.yaml`：`rustlin-gateway` 是副本服务（无固定容器名、无 `ports`，只 `expose` 8787；
+  `deploy.replicas` 取 `${RUSTLIN_GATEWAY_REPLICAS:-2}`）；`rustlin-proxy` 是唯一发布
+  `${RUSTLIN_GATEWAY_PORT:-8787}:8787` 的入口；`rustlin-postgres` 和 `rustlin-redis` 的
+  5432/6379 只在同一私有 compose 网络内，不写 `ports`。代理的 `depends_on` 等 gateway
+  healthy；它和 gateway 都通过 bash `/dev/tcp` 请求 `/healthz`（镜像里没有 curl/wget）。
 - `.env.example` → `.env`（chmod 600，git 忽略）：`POSTGRES_DB`/`POSTGRES_USER`/
   `POSTGRES_PASSWORD`、`REDIS_PASSWORD`、`REDIS_MAXMEMORY`（默认 `256mb`），以及 `RIG_IMAGE`、
   `RUSTLIN_GATEWAY_PORT`、`RIG_MODEL`、`RIG_BASE_URL`、`RIG_API_KEY`、`RUSTLIN_RIG_TOOLS`、
-  并发/用户/UID/TTL 等变量。Compose 自己拼出 `DATABASE_URL` 和 `REDIS_URL`。
+  `RUSTLIN_GATEWAY_REPLICAS`、并发/用户/UID/TTL 等变量。Compose 自己拼出 `DATABASE_URL`
+  和 `REDIS_URL`（用户名、密码和 `POSTGRES_*` 都来自 `.env`，不写进仓库）。
 - PostgreSQL 用 `postgres:17-alpine`，`pg_isready` healthcheck，卷 `rustlin-postgres-data`。
 - Redis 用 `redis:7.4-alpine`，启动参数 `--appendonly yes --appendfsync everysec --requirepass`
   （来自 `REDIS_PASSWORD`）`--maxmemory` `--maxmemory-policy noeviction`，卷
   `rustlin-redis-data`，healthcheck 是带密码的 `redis-cli ping`。
 - gateway 用 `rig-env:1.97.1`，`init: true`，挂 `/home/zero/rig:/rig` 和外部卷 `rigtarget`、
-  `rigregistry`、`righome`；`depends_on` 两个 store 的 `condition: service_healthy`；healthcheck
-  通过 bash `/dev/tcp` 请求 `/healthz`（镜像里没有 curl/wget）。
-- 外部卷 `righome` 保存旧模板、good 和所有用户目录，`rigtarget` 是编译缓存；不要删除。新增的
-  `rustlin-postgres-data`、`rustlin-redis-data` 是认证数据，备份/迁移前不要删除。
+  `rigregistry`、`righome`，并把新的共享卷 `rustlin-users` 挂到 `/righome/users`；副本依赖
+  两个 store healthy。代理复用同一个 `rig-env` 镜像，挂源码和 `rigtarget` 以运行刚构建的
+  `rustlin-proxy`。
+- `righome` 保存 `/righome/settings.toml`、`/righome/skills`、`/righome/bin/good` 等模板和
+  工具；`rustlin-users` 保存全部用户目录（`<user_id>/righome`、`workspace`）。`rigtarget`
+  是编译缓存；这三个外部/共享卷不要删除。`rustlin-postgres-data`、`rustlin-redis-data` 是
+  认证与 token family 数据（含撤销状态和跨副本 lease）；它们也不能删。迁移/备份前至少协调
+  备份 PostgreSQL 和 `rustlin-users`，并保留 `righome` 中一致版本的模板和 agent。
 
 日常命令（`~/rustlin-gateway.sh`）：
 
 ```bash
-~/rustlin-gateway.sh start     # 构建网关，compose up --wait，重启 gateway 并等 healthy
-~/rustlin-gateway.sh build     # 只编译网关二进制（不改服务）
-~/rustlin-gateway.sh status    # compose ps
-~/rustlin-gateway.sh logs      # 三服务末尾日志
-~/rustlin-gateway.sh restart   # 仅重启 gateway（不改环境变量，不会重建二进制）
-~/rustlin-gateway.sh stop      # 停三服务，保留卷
-~/rustlin-gateway.sh down      # 删除三服务容器，保留卷
+~/rustlin-gateway.sh start     # 编译 gateway+proxy，创建/更新栈并重启、等所有副本 healthy
+~/rustlin-gateway.sh build     # 只编译两个二进制（不改服务）
+~/rustlin-gateway.sh scale 4   # 写回 RUSTLIN_GATEWAY_REPLICAS=4，扩到 4 个 gateway 副本并等 healthy
+~/rustlin-gateway.sh status    # compose ps，可看到副本编号、代理和两个存储
+~/rustlin-gateway.sh logs      # 整个栈末尾 100 行日志
+~/rustlin-gateway.sh restart   # 重启 gateway 副本和 proxy（不改环境变量，不会重新构建）
+~/rustlin-gateway.sh stop      # 停容器，保留卷
+~/rustlin-gateway.sh down      # 删除容器和网络，保留卷
 ```
 
-`docker restart rustlin-gateway` 不会重新读取环境变量；改 `.env` 或代码后应运行
-`~/rustlin-gateway.sh start`。`start` 若发现旧的单容器 `rustlin-gateway` 没有本 compose 项目
-标签，会先删除它再创建三服务。`.env` 不提交；把密码放这里而不是命令行参数/README。
+`scale` 接受 1–64；它通过脚本安全地改 `.env` 的 `RUSTLIN_GATEWAY_REPLICAS`，重编译后
+`compose up` 并等每个副本都 healthy。网关副本没有固定容器名（Compose 生成
+`rustlin-rustlin-gateway-1`、`-2`…），所以不要对 `rustlin-gateway` 这个名字执行 `docker exec`
+或 `docker restart`；直接 `docker restart <某个副本>` 也不会重读环境变量。改 `.env` 或代码后
+用 `~/rustlin-gateway.sh start` 或 `scale N`。`start`/`scale` 若发现旧的无 Compose 标签或旧
+单容器 gateway，会先移除它再创建/调整副本服务。`.env` 不提交；密码只放这里。
+
+**从旧单实例升级到共享卷**：新版把新卷 `rustlin-users` 挂到 `/righome/users`，会遮住旧
+`righome` 卷里的同名目录。旧部署若已有真实用户目录，必须先停网关，把旧 `/righome/users`
+完整复制到 `rustlin-users`（保留所有者和 0700 权限），再启动并检查；本机这次升级前已经确认
+`/righome/users` 为空且 PostgreSQL 无用户，所以不需要迁移，也没有数据丢失。没有自动迁移脚本。
 
 手工单测和构建（不依赖数据库）：
 
@@ -305,9 +373,24 @@ refresh 过期行保留与后台清理、同一 family 的并发 refresh/logout 
 断言过严（rig 给 shell 自动注入的编辑器分页默认环境变量、以及 rig 会从工具子环境移除
 `RIG_SESSION` 的既有安全设计），经实际 agent 进程环境和补充探针 13 项确认均不是网关缺陷。
 
-### 从旧单容器升级
+本轮横向扩容版本在同一台服务器上另做了 **105 项真实黑盒检查，105 通过 / 0 失败**：
+经 proxy 看 `instance`、创建 UID 20001/20002 用户并核对共享卷权限、`scale 2→3→2` 后旧 token
+和聊天仍可用、两个副本上的同一 session 续聊、经 proxy 的 SSE、Redis lease 的跨副本串行与
+跨用户并行、stale lease 过期后的等待恢复、停一个副本时 proxy 继续 200 且恢复后重新分发，以及
+最终清空测试数据。测试前库/Redis/目录均为空，测试后也恢复为空。
 
-先备份原容器配置，再生成 `.env`；`~/rustlin-gateway.sh start` 会自动移除旧单容器并以相同名字
-创建 compose 的 gateway 服务。旧版 `/righome/users/.accounts` 账户/永久 token 不被本版读取，
-没有自动迁移脚本；本机升级时该目录为空，无需迁移。schema 会在 gateway 启动时自动建表。
-如果 Redis/PG 仍在启动，gateway 的 `depends_on` 会先等其健康后再启动。
+随后由独立的 DSH 子代理从干净基线复验扩容版：**160 项通过 / 0 失败**（154 项脚本断言，
+另有 6 项初始基线检查）。它复测了经 proxy 命中 2/3 个实例、UID 与共享卷权限、跨用户隔离、
+Redis lease 有界 TTL 与约 15 秒续租、同用户跨副本串行且不同用户并行、同 session 跨副本续聊、
+SSE、`scale 2→3→2`、停一个副本时 proxy 连续 200 以及恢复后重新分流；最终仍为 2 副本
+healthy 且库/Redis/用户目录为空。真正跨主机仍不在本次自动验收范围内。
+
+### 从旧版本升级
+
+从最早的 `/righome/users/.accounts` 文件账户版升级时，旧账户/永久 token 不被本版读取，没有
+自动迁移脚本；本机当时该目录为空。schema 会在 gateway 启动时自动建表。从单 gateway 的
+Redis+PostgreSQL 版升级到副本版时，`~/rustlin-gateway.sh scale 2` 会自动移除旧的单容器
+`rustlin-gateway`（脚本核对 Compose 标签）并以副本服务重建，同时创建 `rustlin-proxy` 和
+`rustlin-users` 卷。**但如果旧 `/righome/users` 里已有用户文件，新卷会先遮住它们，必须按
+上一节说明先人工复制进 `rustlin-users` 再启动**；本机升级时该目录为空，所以无迁移。已有
+PostgreSQL 表结构不需要手工改，gateway 启动时会自动建立新增索引。

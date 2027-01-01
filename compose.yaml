@@ -49,16 +49,18 @@ services:
 
   rustlin-gateway:
     image: ${RIG_IMAGE:-rig-env:1.97.1}
-    container_name: ${RUSTLIN_GATEWAY_NAME:-rustlin-gateway}
     restart: unless-stopped
     init: true
-    ports:
-      - "${RUSTLIN_GATEWAY_PORT:-8787}:8787"
+    deploy:
+      replicas: ${RUSTLIN_GATEWAY_REPLICAS:-2}
+    expose:
+      - "8787"
     volumes:
       - /home/zero/rig:/rig
       - rigtarget:/rig/target
       - rigregistry:/usr/local/cargo/registry
       - righome:/righome
+      - rustlin-users:/righome/users
     working_dir: /rig
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-rustlin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@rustlin-postgres:5432/${POSTGRES_DB:-rustlin}?sslmode=disable
@@ -101,6 +103,36 @@ services:
       start_period: 10s
     logging: *default-logging
 
+  rustlin-proxy:
+    image: ${RIG_IMAGE:-rig-env:1.97.1}
+    container_name: rustlin-proxy
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${RUSTLIN_GATEWAY_PORT:-8787}:8787"
+    volumes:
+      - /home/zero/rig:/rig
+      - rigtarget:/rig/target
+    working_dir: /rig
+    environment:
+      RUSTLIN_PROXY_LISTEN: 0.0.0.0:8787
+      RUSTLIN_PROXY_UPSTREAM: rustlin-gateway:8787
+    command: ["/rig/target/debug/rustlin-proxy"]
+    depends_on:
+      rustlin-gateway:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8787; printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; grep -q "\"ok\":true" <&3'
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
 volumes:
   rigtarget:
     external: true
@@ -112,3 +144,5 @@ volumes:
     name: rustlin-postgres-data
   rustlin-redis-data:
     name: rustlin-redis-data
+  rustlin-users:
+    name: rustlin-users

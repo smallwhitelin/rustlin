@@ -14,7 +14,7 @@
 | `crates/rig-core/src/catalog/models.json` | `openai` 供应商下新增模型条目 `RadixArk/Qwen4-35B-A3B-NVFP4`（Qwen4 35B A3B NVFP4，SGLang；context 1048576、output 65536、支持 tool_call）。 |
 | `README-DOCKER.md` | 新增 Docker 运行/重建的详细中文说明。 |
 | `README.md` | 本文件：rustlin 说明 + 上游 rig README。 |
-| `crates/rustlin-gateway`、`rustlin-gateway.sh`、`compose.yaml`、`.env.example` | 新增多用户 Axum HTTP/SSE 网关（`POST /api/users`、`/api/auth/refresh`、`/api/auth/logout`、`/api/me`、`/api/chat`、`/api/chat/stream`、`/healthz`）：Redis 短期 access + PostgreSQL 长期 refresh、Bearer 鉴权、每用户 RIGHOME / workspace / Linux UID 隔离；Compose 同时运行 gateway、PostgreSQL、Redis。 |
+| `crates/rustlin-gateway`、`rustlin-gateway.sh`、`compose.yaml`、`.env.example` | 新增多用户 Axum HTTP/SSE 网关（`POST /api/users`、`/api/auth/refresh`、`/api/auth/logout`、`/api/me`、`/api/chat`、`/api/chat/stream`、`/healthz`）：Redis 短期 access + PostgreSQL 长期 refresh、Bearer 鉴权、每用户 RIGHOME / workspace / Linux UID 隔离。默认 2 个无状态 gateway 副本，由内置 `rustlin-proxy` TCP 负载均衡分发；Redis lease 做跨副本每用户互斥，共享卷 `rustlin-users` 保存用户目录，`scale N` 可扩缩副本。 |
 | `settings.minimal.toml` | 新增最小 agent 配置：保留工具、skills 等核心能力，关闭 TUI 等附加功能，编译时不再引入 `rig-tui` / `rig-plugins`。 |
 
 ## 快速开始（Docker）
@@ -67,6 +67,7 @@ docker build -t rig-env:1.97.1 .
 | `rigtarget` | `/rig/target` | cargo target：launcher 编译产物 |
 | `rigregistry` | `/usr/local/cargo/registry` | cargo registry 缓存（rsproxy） |
 | `righome` | `/righome`（`RIG_HOME`） | agent 构建缓存/暂存、`sessions/`、`build.log` |
+| `rustlin-users` | 网关副本的 `/righome/users` | 多用户网关的全部用户目录（共享卷，遮住 `righome` 卷里的同名目录） |
 
 > 卷里是编译缓存和 agent/会话数据，不要用 `docker volume rm` / `docker system prune --volumes` 清理。
 
@@ -75,7 +76,7 @@ docker build -t rig-env:1.97.1 .
 
 ## Axum 网关（rustlin-gateway）
 
-`crates/rustlin-gateway` 是给前端用的多用户 Axum HTTP/SSE 网关（监听 8787），运行在 Docker Compose 的三个服务里：`rustlin-gateway`、`rustlin-postgres`（PostgreSQL 17）和 `rustlin-redis`（Redis 7.4）。只有网关的 8787 发布到宿主机；PostgreSQL 和 Redis 只在私有网络内、各有独立卷。第一次启动先复制 `.env.example` 为 `.env`，把 `POSTGRES_PASSWORD`、`REDIS_PASSWORD` 改成随机值并 `chmod 600 .env`，再运行 `~/rustlin-gateway.sh start`（增量构建网关 → `compose up --wait` → 重启 gateway → 等 healthy）。`.env` 不入 git，密码不要贴日志。
+`crates/rustlin-gateway` 是给前端用的多用户 Axum HTTP/SSE 网关。Docker Compose 栈默认有 2 个无状态 `rustlin-gateway` 副本、1 个 `rustlin-proxy`（唯一发布宿主机 8787 的 TCP 入口）、`rustlin-postgres`（PostgreSQL 17）和 `rustlin-redis`（Redis 7.4）。PostgreSQL、Redis 只在私有网络内、各有独立卷；用户目录在挂给所有副本的共享卷 `rustlin-users`。第一次启动先复制 `.env.example` 为 `.env`，把 `POSTGRES_PASSWORD`、`REDIS_PASSWORD` 改成随机值并 `chmod 600 .env`，再运行 `~/rustlin-gateway.sh start`（增量构建 gateway+proxy → `compose up --wait` → 重启副本和 proxy → 等全部 healthy）。默认 `RUSTLIN_GATEWAY_REPLICAS=2`，可用 `~/rustlin-gateway.sh scale N` 扩缩。`.env` 不入 git，密码不要贴日志。
 
 - `POST /api/users`：公开分配 `user_id`、Linux UID 和一对 token。`access_token`（`rla_…`）默认 30 分钟，Redis 只存它的 SHA-256 key 加 TTL；`refresh_token`（`rlr_…`）默认 30 天，PostgreSQL 只存它的 SHA-256。响应带 `expires_in`、`access_token_expires_at`、`refresh_expires_in`、`refresh_token_expires_at`；之后请求带 `Authorization: Bearer <access_token>`。
 - `POST /api/auth/refresh`：body `{"refresh_token":"rlr_…"}`，发一对新 token，旧 refresh 立即失效。重放已用 refresh 会撤销整个 token family（并立即封掉其所有 access）。客户端并发的 401 刷新请合并成一次；普通换票后旧 access 仍可用到自己的 TTL。
@@ -89,11 +90,11 @@ docker build -t rig-env:1.97.1 .
 
 账户、UID 和 refresh 会话在 PostgreSQL（`users` / `refresh_sessions`，启动时自动建表）；短期 access 在 Redis。用户凭据只在创建/刷新时返回一次，服务器不存明文；旧的 `/righome/users/.accounts` 文件账户版已移除，本版不自动迁移旧账户（实际升级时无旧账户）。每个用户的正本在 `/righome/users/<user_id>/`（`righome/`、`workspace/`，各自 UID 所有、0700）。网关以 root 创建目录并 chown，随后把每个 agent 子进程降权到该用户自己的 UID/GID（清除附加组）；工具（read/edit/write/shell）也在这个 UID 下运行。用户之间不能互读会话或工作区。网关直接调用 `/righome/bin/good`，不再走会重新 cargo 构建的 `/rig/target/debug/rig` 启动器。
 
-并发默认全网关 8 个 agent 进程、每用户 1 个（`RUSTLIN_MAX_CONCURRENCY` / `RUSTLIN_MAX_PER_USER`）；同一用户一次只跑一轮，新请求排队。这些信号量目前只在单个网关进程内；以后运行多个网关副本时要改用 Redis 分布式限流，并把 `righome` 的用户数据放到共享存储。每轮默认最多 `RUSTLIN_TURN_TIMEOUT_SECONDS=1800` 秒（含工具）；超时 JSON 返回 `504 turn_timeout`，SSE 发 `error` 且不发 `done`，并先让 rig 清理工具进程。agent 子进程的环境只透传白名单，拿不到 `DATABASE_URL`、`REDIS_URL` 等网关凭据。同一 token family 的 refresh/logout 在 PostgreSQL 串行化，access 校验以数据库是否仍有活跃 refresh 行为真源；过期超过 7 天的 refresh 行由后台清理（间隔 `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS=3600`）。`~/rustlin-gateway.sh` 管理 Compose 栈（`start` / `build` / `stop` / `restart` / `status` / `logs` / `down`）。`.env`、接口、存储、故障恢复、隔离边界与安全限制详见 `crates/rustlin-gateway/README.md`。
+并发：`RUSTLIN_MAX_CONCURRENCY`（默认 8）是每个 gateway 进程的 agent 上限（集群合计为 N 副本 × 8）；`RUSTLIN_MAX_PER_USER`（默认 1）是每用户跨所有副本的并发轮数上限，由 Redis lease（KEY `rustlin:user-slot:*`，TTL 60s、每 15s 续租）强制。跨副本锁让同一用户跨副本仍串行、不同用户可并行；所有槽占用时轮询等待，超过轮次时限返回 `429 user_busy`。遇到扩容/副本故障不丢会话：状态在共享 PostgreSQL、Redis、`rustlin-users` 卷。每轮默认最多 `RUSTLIN_TURN_TIMEOUT_SECONDS=1800` 秒（含工具）；超时 JSON 返回 `504 turn_timeout`，SSE 发 `error` 且不发 `done`，并先让 rig 清理工具进程。agent 子进程的环境只透传白名单，拿不到 `DATABASE_URL`、`REDIS_URL` 等网关凭据。同一 token family 的 refresh/logout 在 PostgreSQL 串行化，access 校验以数据库是否仍有活跃 refresh 行为真源；过期超过 7 天的 refresh 行由后台清理（间隔 `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS=3600`）。`/healthz` 和 `/api/me` 带 `instance` 便于验证负载均衡是否命中不同副本。`~/rustlin-gateway.sh` 管理栈（`start` / `build` / `scale N` / `stop` / `restart` / `status` / `logs` / `down`）。`.env`、接口、存储、故障恢复、隔离边界、扩容方案与多机条件详见 `crates/rustlin-gateway/README.md`。
 
 > 注册接口目前开放、没有邮箱验证、管理员审批、注册限流或找回入口；没有管理员批量吊销/删除账户的 HTTP 接口。持有 refresh 可 logout 撤销整个 family。HTTP 还没有 TLS；上公网前需要 HTTPS 终止和防火墙。不要把 8787 直接明文暴露。
 
-部署验收（2027-01-01）：14 个单元测试 + 314 项黑盒检查通过（含超时清理、环境白名单、并发 refresh/logout 与过期清理）；随后 DSH 子代理独立复验最终有效 **345/345 通过**。
+部署验收（2027-01-01）：14 个单元测试 + 314 项单实例黑盒检查通过（含超时清理、环境白名单、并发 refresh/logout 与过期清理），DSH 子代理独立复验最终有效 **345/345 通过**。本轮增加副本版 **105 项扩容黑盒检查全部通过**：`scale 2→3→2`、经 proxy 命中 2/3 个 `instance`、跨副本共享用户目录和续聊/SSE、Redis 每用户 lease 串行/不同用户并行、stale lease 等待、停一个 gateway 的故障恢复及清空测试数据；DSH 子代理从干净基线独立复验扩容版 **160 项通过 / 0 失败**（154 项脚本断言 + 6 项初始基线检查）。真正跨机仍须共享 PostgreSQL/Redis 与支持 UID 权限的文件卷，默认 Compose 只验证同机多副本，跨机不在本次自动验收范围内。
 
 ### 最小 agent 配置（settings.minimal.toml）
 
