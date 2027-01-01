@@ -5,13 +5,16 @@
 `/api/me`、`/api/chat`、`/api/chat/stream`；access 过期后用 refresh token 换一对新 token。
 每个用户有独立的 `RIGHOME`、工作目录、Linux UID 和会话，agent 的 shell 工具也以该 UID 运行。
 
-网关在 Docker Compose 栈里以多个无状态副本运行（默认 2 个），由自带的 `rustlin-proxy`
-TCP 负载均衡接收 8787 并分发。短期凭据和跨副本的每用户执行锁放 Redis，账户和长期 refresh
-会话放 PostgreSQL，用户工作文件在独立共享卷 `rustlin-users`（挂载到每个副本的
-`/righome/users`）；模板、工具和构建产物仍在 `righome` 卷。开发说明和实测结果也见仓库
-根目录的 `README-DOCKER.md` 与 `README.md`。
+网关以多个无状态副本运行（每台 gateway 主机默认 2 个）。当前生产由仓库根目录的
+`rustlin-cluster.sh` 通过 SSH 管理彼此独立的 Docker Compose 项目：infra 项目的 PostgreSQL
+和 Redis 是共享后端；每个 gateway 主机跑副本和一个本机 `rustlin-node-proxy`；edge 项目的
+`rustlin-proxy` 监听 8787，把连接分发到所有节点。所有节点经 NFS 挂载同一份
+`/righome`（含 `users/`、模板、skills、`bin/good` 和历史会话）。短期凭据和跨主机/副本的每用户
+执行锁在 Redis，账户和长期 refresh 会话在 PostgreSQL。完整的机器角色、首次部署和加机器步骤见
+仓库根目录的 `README-DOCKER.md`；旧同机 `compose.yaml`/`~/rustlin-gateway.sh` 仍保留作单机路径，
+当前集群不要和它同时启动。
 
-## 快速开始（Compose）
+## 快速开始（多主机 Compose 集群）
 
 在仓库根目录（服务器上是 `/home/zero/rig`）：
 
@@ -21,14 +24,28 @@ cp .env.example .env
 # 在 .env 里把 POSTGRES_PASSWORD 和 REDIS_PASSWORD 改成两个独立随机值，例如 openssl rand -hex 32
 chmod 600 .env
 
-~/rustlin-gateway.sh start   # 增量编译 gateway 和 proxy，启动/更新整个栈并等待 healthy
+# 集群配置：infra/edge 位置、私网地址、端口、NFS、每主机副本数
+cp cluster.env.example cluster.env
+cp cluster.nodes.example cluster.nodes
+# 编辑 cluster.env 和 cluster.nodes；每行 gateway 主机是 <ssh-target|local> <私网地址>
+
+# 首次/迁移：infra 主机上准备 NFS 共享；已有 righome 卷可作种子
+sudo RUSTLIN_CLUSTER_NFS_SEED_FROM=/var/lib/docker/volumes/righome/_data \
+  ./rustlin-cluster.sh bootstrap-nfs
+./rustlin-cluster.sh check
+./rustlin-cluster.sh up        # 构建并在各主机启动 infra → gateway → edge，等全部 healthy
+
 ```
 
-`start` 会先执行 `cargo build -p rustlin-gateway`（同时产出 `rustlin-gateway` 和
-`rustlin-proxy` 两个二进制），再 `docker compose up -d --wait`，最后重启全部网关副本和 proxy
-让绑定目录里刚构建的二进制生效，并等待健康检查通过。默认 2 个副本，可用
-`~/rustlin-gateway.sh scale N` 修改（N 为 1–64，会写回 `.env` 的
-`RUSTLIN_GATEWAY_REPLICAS`）。重复执行是安全的。`.env` 不进 git；`.env.example` 只有占位符。
+详细的主机前提（Docker + Compose plugin、各主机同一路径的仓库、`rig-env:1.97.1` 镜像、
+NFS 服务端/客户端、非交互 SSH）、旧单机栈迁移到 NFS 种子、真实/逻辑双机验收限制都在
+`README-DOCKER.md`。已有用户数据时不要只跑上面的种子：旧单机扩容版的 `rustlin-users` 卷
+如有内容，要先复制到 `/srv/rustlin/righome/users/`。`.env`、`cluster.env`、`cluster.nodes`、
+`.cluster/` 都已被 git 忽略。重复运行 `up` 是幂等的；`scale N` 改的是**每台** gateway 主机的
+副本数，例如 2 台主机 N=2 共 4 个副本。
+
+旧同机单栈仍可在没有集群栈运行时用 `~/rustlin-gateway.sh start`；它使用 `compose.yaml`、
+Redis/PostgreSQL 容器和本地 `rustlin-users` 卷，不是当前部署路径。
 
 ```bash
 # 1. 分配一个用户
@@ -208,10 +225,10 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
   工具组，最多等 10 秒再 SIGKILL；之后释放每用户和全局并发名额。不能只杀 rig 的进程组，因为
   shell 工具会把命令放到自己的 session。
 - **二进制**：直接执行已编译的 `/righome/bin/good`，不是每次重新 cargo 的
-  `/rig/target/debug/rig` 启动器。`rustlin-gateway.sh` / Compose 已把 `RUSTLIN_RIG_BIN` 指向 good。
-- **并发（跨网关副本有效）**：`RUSTLIN_MAX_CONCURRENCY`（默认 8）是**每个 gateway 进程**同时
-  运行的 agent 上限，由进程内信号量控制；N 个副本合计最多 N×8，集群上限随副本数线性增加。
-  `RUSTLIN_MAX_PER_USER`（默认 1）由 Redis lease 跨所有副本生效：执行前依次尝试
+  `/rig/target/debug/rig` 启动器。Compose 已把 `RUSTLIN_RIG_BIN` 指向 good。
+- **并发（跨主机/副本有效）**：`RUSTLIN_MAX_CONCURRENCY`（默认 8）是**每个 gateway 进程**
+  同时运行的 agent 上限，由进程内信号量控制；集群合计是主机数 × 每主机副本数 × 该值。
+  `RUSTLIN_MAX_PER_USER`（默认 1）由 Redis lease 跨所有节点和副本生效：执行前依次尝试
   `rustlin:user-slot:{user_id}:{index}`（index 从 0 到上限-1）的 `SET NX PX 60000`；持有期间
   每 15 秒用 compare-and-pexpire 续租，结束或超时用 compare-and-delete 释放。所有槽都占用时每
   100ms 重试，直到等待满 `RUSTLIN_TURN_TIMEOUT_SECONDS` 后返回 `429 user_busy`。正常退出立即
@@ -225,42 +242,84 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
   key 来代替正常 refresh/logout。旧的 `.accounts/*.json` 文件账户机制已移除，本版不自动迁移旧账户。
 - **限制**：`POST /api/users` 是开放注册，没有邮箱验证、管理员审批或注册限流；没有手机号/密码
   登录或找回入口；没有管理员批量吊销。HTTP 还没有 TLS，上公网前必须有 HTTPS 终止、注册/请求
-  限速和防火墙。不要把 PostgreSQL/Redis 端口发布到公网。单机多副本已实现并实测；跨机器的
-  边界和所需条件见下面的「横向扩容」。
+  限速和防火墙。不要把 PostgreSQL/Redis 或 NFS 端口发布到公网。单机多副本和逻辑双主机
+  Compose 已实测；真实物理多机限制与验证范围见下面的「横向扩容」和根目录 `README-DOCKER.md`。
 
-## 横向扩容
+## 横向扩容（Docker Compose 多主机）
 
-**已实现并实测的是同一台 Docker 主机上的多副本**：`rustlin-gateway` 默认 2 个副本（无固定
-容器名、不直接发布端口），`rustlin-proxy` 是唯一发布 8787 的入口。它把每个入站 TCP 连接
-round-robin 分给 `rustlin-gateway` DNS 返回的副本；每 2 秒重新解析，连接某副本失败会依次尝试
-其它地址；连上后字节双向透传（SSE 可用），已建立的连接不会在请求中途重试或改道。代理只支持
-一个上游主机名解析出多个地址，不做健康检查摘除、TLS 终止或动态扩容 API——用
-`~/rustlin-gateway.sh scale N` 改副本数，脚本等待所有副本和新代理 healthy 再返回。
+**已实现并由 `rustlin-cluster.sh` 管理的是多主机 Docker Compose 拓扑**：每个主机有自己的
+Docker daemon 和 Compose 项目，控制器通过 SSH 调用同一份 `compose.cluster.yaml` 的不同 profile。
+默认角色如下（所有角色可在一台机器，也可拆开）：
 
-扩容时副本之间不共享进程内状态：token 与撤销在 Redis/PostgreSQL，每用户并发 lease 在 Redis，
-每用户目录在挂到所有副本的同一 `rustlin-users` 卷，历史会话文件也在这个卷里。因此任意副本都能
-续接同一个 session，重新扩缩容/重启某个副本不需要迁移会话。`RUSTLIN_MAX_CONCURRENCY` 按副本
-计数；要增加一台主机的吞吐，增大 `RUSTLIN_MAX_CONCURRENCY` 或 `scale N` 到宿主机 CPU/内存允许
-的数量（默认镜像仍是调试构建，生产前请压测并改用合适的发布构建）。
+| 项目 | 主机 | 内容 |
+| --- | --- | --- |
+| `<prefix>-infra` | `RUSTLIN_CLUSTER_INFRA_HOST`（当前 `local`） | 唯一的 PostgreSQL 17、Redis 7.4，只在 infra 私网地址发布 5432/6379；NFS 导出 `/srv/rustlin/righome` |
+| `<prefix>-node-<N>` | `cluster.nodes` 每行一台 gateway 主机 | 每主机 `RUSTLIN_GATEWAY_REPLICAS` 个无状态 gateway（默认 2）＋本机 `rustlin-node-proxy`，只在该节点私网地址发布 8788 |
+| `<prefix>-edge` | `RUSTLIN_CLUSTER_EDGE_HOST`（当前 `local`） | `rustlin-proxy`，唯一公网入口 8787，上游为所有节点的 `<地址>:8788` |
 
-**真正跨机器还需满足以下条件，当前 Compose 默认没有自动完成也没有跨机实测**：
+入口链路：客户端 → edge:8787 → 每个节点一个上游 → 本机 `rustlin-gateway:8787` DNS 副本。
+`rustlin-proxy` 对每个入站 TCP 连接 round-robin；`RUSTLIN_PROXY_UPSTREAM` 支持**逗号分隔多个
+`host:port`**（去空白、忽略空项，解析结果去重后轮转，连接失败试下一个地址）。edge 的上游列表
+由控制器从 `cluster.nodes` 生成，每个 node-proxy 仍用默认 `rustlin-gateway:8787`。已建立的
+连接固定在一个上游，无 HTTP 级重试或主动健康摘除；扩缩容/实例重启断掉的 SSE/聊天不会自动
+重放，客户端重连继续。`/healthz` 与 `/api/me` 的 `instance` 是容器 HOSTNAME，用来确认实际
+命中几个副本/主机。
 
-1. 所有 gateway 指向同一套 PostgreSQL 和 Redis（不是每台机器一份本地 Compose 依赖）；
-   数据库/Redis 必须有各主机可达的地址、凭据和网络隔离。
-2. 每个主机上的 `/righome/users` 必须是同一份支持 POSIX 权限/锁语义的共享文件系统（如
-   NFS/CephFS）；当前 Compose 的 `rustlin-users` 是宿主本地 named volume，只属于本机。还要准备
-   相同的模板和 `/righome/bin/good`（`righome` 的模板/二进制也需共享或同步）。所有主机上
-   分配的数值 UID/GID 必须一致，文件系统要保留 0700 所有者和 chown。
-3. 所有副本使用同一网关版本和配置，并在它们前面放能发现所有 gateway 地址的负载均衡/TCP 代理
-   （自带 proxy 只解析一个主机名；外部可用 DNS round-robin 或多个 A/AAAA 记录，或换成支持
-   多后端的代理）。不要同时让两个入口抢同一个宿主机端口。
-4. 单机 Compose 的 `rustlin-postgres`/`rustlin-redis` 服务名只在 project 私有网络内有效；
-   多机时需用等价的共享端点/overlay 网络/编排覆盖 Compose 连接参数。容器仍须以 root 才能
-   chown 和降权，不要把 Docker socket 或宿主目录挂进不可信用户。
+扩容时的共享状态：短期 access、撤销 family 标记和**每用户 lease** 在 Redis；用户/UID/refresh
+family 在 PostgreSQL；全部用户目录、模板、skills、历史会话、`bin/good` 在 infra 导出的同一
+NFS `/srv/rustlin/righome`，各节点将它挂为共享卷 `rustlin-node-righome` → `/righome`。副本
+之间的 `RUSTLIN_MAX_PER_USER` 由 Redis `SET NX PX 60000` 的 `rustlin:user-slot:*` lease 生效
+（15 秒续租，正常退出 CAS 释放，硬崩溃最迟 60 秒过期），不依赖 TCP 粘性。因此任意节点/副本
+都能用同一 access token 接同一 session；同用户跨主机串行，不同用户可并行。
 
-因此目前“加硬件”可以做在同机上（CPU/内存 + `scale N`/`RUSTLIN_MAX_CONCURRENCY`），已经实测
-2→3→2 扩容、跨副本互斥和故障恢复；跨机扩容是这套共享状态/锁设计支持的下一步，但不等于
-复制一份 Compose 到另一台机器就能工作。
+### 配置和操作
+
+- `cluster.env`（由 `cluster.env.example` 复制）放 `RUSTLIN_CLUSTER_*` 放置/网络/NFS/SSH
+  参数与 `RUSTLIN_GATEWAY_REPLICAS`；`.env` 继续放密钥、模型、gateway 调参。
+- `cluster.nodes` 每行 `<ssh-target|local> <私网地址>`；`add-node` 只追加该行，随后要在
+  infra 主机重跑 `sudo ./rustlin-cluster.sh bootstrap-nfs`（更新 NFS 允许地址）再 `up`。
+- 控制器脚本命令：`check`、`up [infra|gateway|edge]`、`status`、`scale N`（1–64，写回
+  `cluster.env` 的 `RUSTLIN_GATEWAY_REPLICAS`，**每台** gateway 主机变 N 个副本）、
+  `add-node SSH_TARGET ADDR`、`stop`、`down`（保留卷）、`bootstrap-nfs`（infra、root）。
+  `up` 会在各 gateway 主机执行 `rustlin-gateway.sh build`（只编译，不启动旧 Compose），再用
+  独立项目 `up` 并等 healthy。脚本不同步源码：每台主机必须在同一绝对路径有同一版本仓库和
+  `rig-env:1.97.1` 镜像；改代码要分发到所有 gateway/edge 主机再 `up`。
+- 首次或新增节点需要 infra 主机安装 `nfs-kernel-server`、`nfs-common`、`rsync`，gateway
+  主机安装 NFSv4 客户端（通常 `nfs-common`）；只需私网开放 111/2049/mountd。NFS 导出用
+  `rw,sync,no_subtree_check,no_root_squash`，只允许 `cluster.nodes` 地址和可选
+  `RUSTLIN_CLUSTER_NFS_ALLOW`；`no_root_squash` 用于保留数值 UID/chown/0700 语义，不可对公网
+  开放。PostgreSQL/Redis 无 TLS，只绑私网 `RUSTLIN_CLUSTER_INFRA_BIND`；node 的 8788 和 NFS
+  也只应留在私网。当前 proxy 不做 TLS，上公网仍要前置 HTTPS。
+- 首次迁移的种子可用旧 `righome` 卷：
+  `sudo RUSTLIN_CLUSTER_NFS_SEED_FROM=/var/lib/docker/volumes/righome/_data ./rustlin-cluster.sh bootstrap-nfs`。
+  只在导出目录为空时复制并保留数值属主；已有数据不覆盖。若旧单机扩容版 `rustlin-users` 卷
+  非空，必须另行完整复制到 `/srv/rustlin/righome/users/`。完整步骤见 `README-DOCKER.md`；
+  **不能同时启动旧 `~/rustlin-gateway.sh start` 和集群边缘入口**。
+
+容量 = gateway 主机数 × 每主机副本数 × 每进程 `RUSTLIN_MAX_CONCURRENCY`。要加机器就准备新
+主机、`add-node`、更新导出并 `up`；要加同机副本就 `scale N`（如果 Host 有足够 CPU/内存）。
+默认镜像是 debug 构建，生产前应压测和改合适构建。当前仍是单点基础设施：一台 infra 主机承载
+唯一 PostgreSQL、Redis 和 NFS 导出，没有数据库/NFS 高可用；更大规模要把它们换成托管/高可用
+后端，或按用户分片固定路由，并使用真正的高可用共享存储。gateway 容器自身有
+`restart: unless-stopped`，但控制器不自动修复宕机主机或重放进行中的一轮。
+
+### 实测范围
+
+- 单 gateway 主机（2 副本）**87 项**黑盒检查通过：副本分布、NFS 用户目录和 UID/0700、同
+  session 跨副本续聊、SSE、跨副本 lease 串行/不同用户并行、refresh 轮换和重放整族撤销、
+  `scale 2→3→2`、停一个副本/节点 proxy 的恢复。
+- 临时**双逻辑 gateway 主机**（同 aibox 的 `192.168.10.37/32` 地址别名 + 回环 SSH 模拟，
+  每节点 2 副本，共 4 个）**61 项**通过：edge 把连接分到 4 个实例；每 node-proxy 只分发本机；
+  node1 写文件后 node2 同 session 续聊；跨节点 lease 互斥、其他用户并行；node2 换 refresh
+  后 node1 重放旧 refresh 撤销整族；`scale 3→2` 得 6→4 副本；停一个远端 gateway 或 node2
+  proxy 时 edge 继续成功并恢复。随后恢复成 1 台 gateway 主机 ×2 副本、库/Redis/用户目录为空。
+- **限制**：第二台是同一物理机/同一 Docker daemon/kernel 上的逻辑节点，验证了 SSH+Compose
+  控制面、两套节点项目、跨私网地址路由和 NFS 客户端挂载，不验证独立物理机网络、断电、跨机
+  NFSv4/UID 映射或真实故障；在声称生产多机前必须用真实第二主机复测。此前同机副本版通过
+  **105 项**，DSH 独立复验 **160/0**；单实例版 DSH 最终 **345/345**。
+- 旧路径 `compose.yaml` + `~/rustlin-gateway.sh`（同一 Docker network 中的 gateway 副本、
+  `rustlin-proxy`、PG、Redis、卷 `rustlin-users`）保留可用；命令 `start/build/scale/status/logs/
+  restart/stop/down`，`scale` 写 `.env` 的副本数。它不是现在的集群部署方式。
 
 ## 环境变量
 
@@ -274,12 +333,12 @@ round-robin 分给 `rustlin-gateway` DNS 返回的副本；每 2 秒重新解析
 | `RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS` | `3600` | 后台清理早于过期超过 7 天的 refresh 行的间隔（秒，>0） |
 | `RUSTLIN_GATEWAY_ADDR` | `0.0.0.0:8787` | 监听地址（`main.rs` 读取；Compose 中每个副本监听 8787） |
 | `RUSTLIN_INSTANCE_ID` | 容器的 `HOSTNAME` | 可选的实例名，出现在 `/healthz` 和 `/api/me` 的 `instance` 字段 |
-| `RUSTLIN_GATEWAY_REPLICAS` | `2` | Compose/脚本读取的 gateway 副本数；`scale 1..64` 会持久化到 `.env` |
+| `RUSTLIN_GATEWAY_REPLICAS` | `2` | gateway 副本数。集群中由 `cluster.env` 提供，是**每台 gateway 主机**的副本数，`scale 1..64` 写回那里；旧同机 Compose 从 `.env` 读取总副本数 |
 | `RUSTLIN_RIG_BIN` | `rig` | agent 二进制；Compose 里设 `/righome/bin/good`，旧 launcher 不再使用 |
 | `RUSTLIN_RIG_MODEL` | `openai/RadixArk/Qwen4-35B-A3B-NVFP4` | 传给 agent 的 `--model` |
 | `RUSTLIN_RIG_TOOLS` | `read,edit,write,shell` | 传给 agent 的 `--tools=<值>`；空字符串关闭工具 |
-| `RUSTLIN_MAX_CONCURRENCY` | `8` | 每个 gateway 进程同时运行的 agent 进程上限（进程内信号量）；N 副本合计上限为 N×该值 |
-| `RUSTLIN_MAX_PER_USER` | `1` | 每用户跨所有 gateway 副本的并发轮数上限（Redis lease）；超出时轮询等待 |
+| `RUSTLIN_MAX_CONCURRENCY` | `8` | 每个 gateway 进程同时运行的 agent 进程上限（进程内信号量）；集群上限为 主机数 × 每主机副本数 × 该值 |
+| `RUSTLIN_MAX_PER_USER` | `1` | 每用户跨所有主机/副本的并发轮数上限（Redis lease）；超出时轮询等待 |
 | `RUSTLIN_USERS_DIR` | `/righome/users` | 每用户状态根目录；须在可写卷上并仅由网关 root 使用 |
 | `RUSTLIN_SETTINGS_TEMPLATE` | `/righome/settings.toml` | 新用户 settings 模板（必须存在） |
 | `RUSTLIN_SKILLS_TEMPLATE` | `/righome/skills` | 新用户 skills 模板目录（存在则复制） |
@@ -292,11 +351,19 @@ round-robin 分给 `rustlin-gateway` DNS 返回的副本；每 2 秒重新解析
 容器还有模板用的 `RIG_HOME=/righome`、`RIG_SOURCE=/rig`；子进程逐请求的 `RIG_HOME` 被覆盖成
 各用户目录。
 
-`rustlin-proxy` 这个独立二进制读 `RUSTLIN_PROXY_LISTEN`（默认 `0.0.0.0:8787`）和
-`RUSTLIN_PROXY_UPSTREAM`（默认 `rustlin-gateway:8787`）；当前 Compose 固定设置这两个值，不要求
-改 `.env`。
+多主机模式还需要 `cluster.env` 的 `RUSTLIN_CLUSTER_*`（由 `rustlin-cluster.sh` 消费，不传给
+gateway 进程）：`PREFIX`/`DATA_PREFIX`、`INFRA_HOST`/`EDGE_HOST`、`INFRA_ADDRESS`/`INFRA_BIND`、
+`POSTGRES_PORT`/`REDIS_PORT`、`NFS_ADDRESS`/`NFS_EXPORT`/`NFS_VERSION`、`NODE_PORT`、
+`EDGE_BIND`/`EDGE_PORT`、`SSH_PORT`/`SSH_KEY`、`REPO_DIR`/`STATE_DIR`、`NFS_SEED_FROM`/
+`NFS_ALLOW` 以及上面的 `RUSTLIN_GATEWAY_REPLICAS`。默认值/注释见根部 `cluster.env.example`；
+控制器生成各主机 `.cluster/runtime.env`（600），不要手改。
 
-## Compose 部署（gateway 副本 + proxy + PostgreSQL + Redis）
+`rustlin-proxy` 这个独立二进制读 `RUSTLIN_PROXY_LISTEN`（默认 `0.0.0.0:8787`）和
+`RUSTLIN_PROXY_UPSTREAM`（默认 `rustlin-gateway:8787`）。上游可以是逗号分隔的多个
+`host:port`；edge 的上游列表由 `rustlin-cluster.sh` 从 `cluster.nodes` 生成，node-proxy 和旧
+同机 Compose 使用默认的单主机名解析，不要求改 `.env`。
+
+## 旧同机 Compose 部署（`compose.yaml`，保留；当前集群不用）
 
 仓库根目录：
 
@@ -363,9 +430,9 @@ docker run --rm \
   rig-env:1.97.1 cargo build -p rustlin-gateway
 ```
 
-`cargo test -p rustlin-gateway` 当前有 **14** 个不依赖外部服务的单元测试：请求校验、默认值、
+`cargo test -p rustlin-gateway` 当前有 **14 个 gateway 单元测试 + 2 个 proxy 单元测试**（不依赖外部服务）：请求校验、默认值、
 Bearer 解析、token 前缀/唯一性/摘要、`record_from_row`、refresh 请求解析、子进程环境白名单
-和超时错误映射等。数据库/Redis 相关的行为（登录颁发、轮换、重放整族撤销、过期、logout、503
+和超时错误映射，以及 proxy 的多上游解析；数据库/Redis 相关的行为（登录颁发、轮换、重放整族撤销、过期、logout、503
 恢复、跨用户 UID 隔离等）用一台真实部署做了 **314 项黑盒检查**（端到端脚本是部署验收工具，
 不在仓库里作为 cargo test 运行）。其中包含超时/断连后独立 session 的 shell 工具进程清理、
 refresh 过期行保留与后台清理、同一 family 的并发 refresh/logout 等。
@@ -383,7 +450,26 @@ refresh 过期行保留与后台清理、同一 family 的并发 refresh/logout 
 另有 6 项初始基线检查）。它复测了经 proxy 命中 2/3 个实例、UID 与共享卷权限、跨用户隔离、
 Redis lease 有界 TTL 与约 15 秒续租、同用户跨副本串行且不同用户并行、同 session 跨副本续聊、
 SSE、`scale 2→3→2`、停一个副本时 proxy 连续 200 以及恢复后重新分流；最终仍为 2 副本
-healthy 且库/Redis/用户目录为空。真正跨主机仍不在本次自动验收范围内。
+healthy 且库/Redis/用户目录为空。
+
+多主机 Compose 版在同一台 aibox 上通过 **87 项单节点黑盒检查**（1 个 gateway 主机×2 副本，
+`scale 2→3→2`、NFS 共享用户目录、跨副本会话续聊与 SSE、lease 串行、refresh 轮换/重放、
+停副本和 node-proxy 恢复）和 **61 项双逻辑节点检查**（`192.168.10.37/32` 地址别名+回环 SSH
+第二节点，共 4 副本；跨节点文件/会话、跨节点 lease、refresh 整族撤销、`scale 3→2` 得 6→4
+副本、停远端 gateway/proxy 恢复）。验收后恢复成 1 个 gateway 主机×2 副本、库/Redis/用户
+目录为空，临时别名/SSH 密钥/第二节点容器网络已删。**限制**：第二节点同机同内核，不是独立
+物理机；真实跨机网络、断电和 NFSv4/UID 行为仍需真实第二主机复测，不能把逻辑双节点当成
+物理多机验收。infra 的 PostgreSQL/Redis/NFS 仍是单点；详细架构和首次部署/加主机步骤见
+根目录 `README-DOCKER.md` 和 `cluster.env.example`/`cluster.nodes.example`。
+
+随后独立的 DSH 子代理从干净基线完整复验当前部署：**165 项通过 / 0 失败**（baseline 24、
+users 27、NFS 16、isolation 6、replicas 6、chat 7、SSE 6、mutex 10、tokens 19、scale 19、
+failure 7、cleanup 7、final 11）。它在 3 个临时用户上验证了 token/TTL/UID 和 0700 NFS 权限、
+两副本 `/api/me` 与跨副本同 session 续聊、经 edge 的 SSE、Redis lease 的跨副本串行和其它用户
+并行、跨副本 refresh 重放整族撤销、`scale 3→2` 的 6→4 副本、停启一个 gateway 时 edge 仍
+返回 200。终态恢复 2 副本，gateway/node-proxy/edge/infra 全部 healthy，PG users/refresh
+0/0、Redis DBSIZE 0、NFS users 目录空，临时文件清理完毕。范围限制：没有做并发 refresh 竞态、
+自然 TTL 到期或进程崩溃中请求恢复；这是一轮部署行为验收，不替代真实独立第二主机测试。
 
 ### 从旧版本升级
 
@@ -394,3 +480,10 @@ Redis+PostgreSQL 版升级到副本版时，`~/rustlin-gateway.sh scale 2` 会�
 `rustlin-users` 卷。**但如果旧 `/righome/users` 里已有用户文件，新卷会先遮住它们，必须按
 上一节说明先人工复制进 `rustlin-users` 再启动**；本机升级时该目录为空，所以无迁移。已有
 PostgreSQL 表结构不需要手工改，gateway 启动时会自动建立新增索引。
+
+从同机副本版（`compose.yaml`）升级到当前多主机 Compose 版：保留原有 `.env`，新增
+`cluster.env`、`cluster.nodes` 并运行 `rustlin-cluster.sh check/up`。先停旧栈，再将旧
+`righome` 卷内容以 `rsync -a --numeric-ids` 种到 infra 主机的 `/srv/rustlin/righome`，由
+`bootstrap-nfs` 导出给 gateway 地址；旧 `rustlin-users` 若有内容要合入新导出的
+`users/`（本机升级时为空）。旧容器/卷不自动删除，确认新栈健康后再清理。不要再对当前集群
+运行旧 `~/rustlin-gateway.sh start` 或 `scale`。

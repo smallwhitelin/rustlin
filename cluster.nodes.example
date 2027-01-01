@@ -1,0 +1,9 @@
+# One gateway host per line: <ssh-target|local> <private IPv4 or hostname>
+# "local" means this controller host. Remote examples: zero@192.168.10.40
+#
+# Add entries with:
+#   ./rustlin-cluster.sh add-node zero@192.168.10.40 192.168.10.40
+#
+# The address is what the edge proxy uses to reach that host's node proxy
+# on RUSTLIN_CLUSTER_NODE_PORT, and is also automatically allowed by NFS.
+local 192.168.10.36

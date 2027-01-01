@@ -34,3 +34,8 @@ dist/
 # unpatchable `serenity`/`rustls` 0.22 graph that the root workspace excludes.
 examples/discord_bot/Cargo.lock
 models.json.bak-qwen4
+
+# Multi-host cluster topology and generated deployment files
+/cluster.env
+/cluster.nodes
+/.cluster/

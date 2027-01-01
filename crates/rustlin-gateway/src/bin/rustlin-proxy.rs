@@ -1,10 +1,12 @@
 //! A small TCP load balancer for multiple `rustlin-gateway` replicas.
 //!
 //! Each inbound HTTP/1.1 connection is forwarded to one healthy replica,
-//! selected round-robin. The replica list is refreshed from Docker DNS, so
-//! `docker compose up --scale rustlin-gateway=N` is picked up without a
-//! restart. HTTP is proxied at the connection level; SSE streams therefore
-//! pass through unchanged.
+//! selected round-robin. The upstream setting accepts one target or a
+//! comma-separated list of targets (for example one proxy per gateway host).
+//! Every target is refreshed from DNS, so both Docker Compose replica changes
+//! and multiple addresses for a hostname are picked up without a restart.
+//! HTTP is proxied at the connection level; SSE streams therefore pass
+//! through unchanged.
 
 use std::env;
 use std::error::Error;
@@ -25,24 +27,32 @@ const DNS_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Upstreams {
-    target: String,
+    targets: Vec<String>,
     addresses: RwLock<Vec<SocketAddr>>,
     next: AtomicUsize,
 }
 
-async fn resolve(target: &str) -> Vec<SocketAddr> {
-    match tokio::net::lookup_host(target).await {
-        Ok(addresses) => {
-            let mut addresses: Vec<SocketAddr> = addresses.collect();
-            addresses.sort_unstable();
-            addresses.dedup();
-            addresses
-        }
-        Err(error) => {
-            tracing::warn!(%target, %error, "cannot resolve gateway upstreams");
-            Vec::new()
+fn parse_upstreams(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn resolve(targets: &[String]) -> Vec<SocketAddr> {
+    let mut addresses = Vec::new();
+    for target in targets {
+        match tokio::net::lookup_host(target.as_str()).await {
+            Ok(found) => addresses.extend(found),
+            Err(error) => {
+                tracing::warn!(%target, %error, "cannot resolve gateway upstream");
+            }
         }
     }
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
 }
 
 async fn refresh_upstreams(upstreams: Arc<Upstreams>) {
@@ -51,7 +61,7 @@ async fn refresh_upstreams(upstreams: Arc<Upstreams>) {
     interval.tick().await;
     loop {
         interval.tick().await;
-        let addresses = resolve(&upstreams.target).await;
+        let addresses = resolve(&upstreams.targets).await;
         if addresses.is_empty() {
             // A transient DNS failure must not discard the last good pool.
             continue;
@@ -108,17 +118,26 @@ async fn forward(mut inbound: TcpStream, upstreams: Arc<Upstreams>) {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     let listen = env::var("RUSTLIN_PROXY_LISTEN").unwrap_or_else(|_| DEFAULT_LISTEN.to_owned());
-    let target = env::var("RUSTLIN_PROXY_UPSTREAM").unwrap_or_else(|_| DEFAULT_UPSTREAM.to_owned());
+    let raw_targets =
+        env::var("RUSTLIN_PROXY_UPSTREAM").unwrap_or_else(|_| DEFAULT_UPSTREAM.to_owned());
+    let targets = parse_upstreams(&raw_targets);
+    if targets.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "RUSTLIN_PROXY_UPSTREAM must name at least one host:port",
+        )
+        .into());
+    }
     let listener = TcpListener::bind(&listen).await?;
-    let initial = resolve(&target).await;
+    let initial = resolve(&targets).await;
     tracing::info!(
         %listen,
-        %target,
+        ?targets,
         replicas = initial.len(),
         "rustlin gateway proxy listening"
     );
     let upstreams = Arc::new(Upstreams {
-        target,
+        targets,
         addresses: RwLock::new(initial),
         next: AtomicUsize::new(0),
     });
@@ -141,4 +160,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
     run().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_upstreams;
+
+    #[test]
+    fn parses_comma_separated_upstreams() {
+        assert_eq!(
+            parse_upstreams("10.0.0.11:8788, 10.0.0.12:8788"),
+            vec!["10.0.0.11:8788".to_owned(), "10.0.0.12:8788".to_owned()]
+        );
+    }
+
+    #[test]
+    fn ignores_blank_upstream_entries() {
+        assert_eq!(
+            parse_upstreams(" ,10.0.0.11:8788, ,"),
+            vec!["10.0.0.11:8788".to_owned()]
+        );
+        assert!(parse_upstreams(" , ").is_empty());
+    }
 }

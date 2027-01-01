@@ -1,0 +1,202 @@
+# Multi-host Docker Compose topology for rustlin.
+#
+# This file is applied with one profile per role, normally through
+# rustlin-cluster.sh. Every host runs its own Docker daemon and Compose
+# project. The stateful services, gateway nodes and public proxy can be
+# placed on the same host (a one-host cluster) or on different hosts.
+#
+# No top-level project name: the controller passes a stable project name so
+# that the infrastructure, edge proxy and each gateway node stay separate.
+# Start it with -p <project>, never plain `docker compose up`.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ---- role: infra -------------------------------------------------------
+  # PostgreSQL and Redis reachable from gateway hosts over the private LAN.
+  # They publish only on RUSTLIN_CLUSTER_INFRA_BIND, which the controller
+  # sets to the private infrastructure address. Never expose these ports to
+  # the public internet.
+  rustlin-postgres:
+    profiles: ["infra"]
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-rustlin}
+      POSTGRES_USER: ${POSTGRES_USER:-rustlin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      TZ: UTC
+    volumes:
+      - rustlin-postgres-data:/var/lib/postgresql/data
+    ports:
+      - "${RUSTLIN_CLUSTER_INFRA_BIND:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    logging: *default-logging
+
+  rustlin-redis:
+    profiles: ["infra"]
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+      REDIS_MAXMEMORY: ${REDIS_MAXMEMORY:-256mb}
+    command:
+      - sh
+      - -c
+      - exec redis-server --appendonly yes --appendfsync everysec --requirepass "$$REDIS_PASSWORD" --maxmemory "$$REDIS_MAXMEMORY" --maxmemory-policy noeviction
+    volumes:
+      - rustlin-redis-data:/data
+    ports:
+      - "${RUSTLIN_CLUSTER_INFRA_BIND:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    logging: *default-logging
+
+  # ---- role: gateway -----------------------------------------------------
+  # Stateless gateway replicas. User files live on the NFS-backed volume;
+  # auth state and per-user locks live in the shared PostgreSQL/Redis.
+  rustlin-gateway:
+    profiles: ["gateway"]
+    image: ${RIG_IMAGE:-rig-env:1.97.1}
+    restart: unless-stopped
+    init: true
+    deploy:
+      replicas: ${RUSTLIN_GATEWAY_REPLICAS:-2}
+    expose:
+      - "8787"
+    volumes:
+      - ${RUSTLIN_CLUSTER_REPO_DIR:?run through rustlin-cluster.sh}:/rig
+      - rigtarget:/rig/target
+      - rigregistry:/usr/local/cargo/registry
+      - rustlin-righome:/righome
+    working_dir: /rig
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-rustlin}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@${RUSTLIN_CLUSTER_INFRA_ADDRESS:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_POSTGRES_PORT:-5432}/${POSTGRES_DB:-rustlin}?sslmode=disable
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@${RUSTLIN_CLUSTER_INFRA_ADDRESS:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_REDIS_PORT:-6379}/0
+      RUSTLIN_GATEWAY_ADDR: 0.0.0.0:8787
+      RUSTLIN_RIG_BIN: /righome/bin/good
+      RUSTLIN_RIG_MODEL: ${RIG_MODEL:-openai/RadixArk/Qwen4-35B-A3B-NVFP4}
+      RUSTLIN_RIG_TOOLS: ${RUSTLIN_RIG_TOOLS-read,edit,write,shell}
+      RUSTLIN_MAX_CONCURRENCY: ${RUSTLIN_MAX_CONCURRENCY:-8}
+      RUSTLIN_MAX_PER_USER: ${RUSTLIN_MAX_PER_USER:-1}
+      RUSTLIN_USERS_DIR: /righome/users
+      RUSTLIN_SETTINGS_TEMPLATE: /righome/settings.toml
+      RUSTLIN_SKILLS_TEMPLATE: /righome/skills
+      RUSTLIN_UID_BASE: ${RUSTLIN_UID_BASE:-20001}
+      RUSTLIN_MAX_USERS: ${RUSTLIN_MAX_USERS:-4096}
+      RUSTLIN_ACCESS_TTL_SECONDS: ${RUSTLIN_ACCESS_TTL_SECONDS:-1800}
+      RUSTLIN_REFRESH_TTL_SECONDS: ${RUSTLIN_REFRESH_TTL_SECONDS:-2592000}
+      RUSTLIN_TURN_TIMEOUT_SECONDS: ${RUSTLIN_TURN_TIMEOUT_SECONDS:-1800}
+      RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS: ${RUSTLIN_REFRESH_CLEANUP_INTERVAL_SECONDS:-3600}
+      RIG_HOME: /righome
+      RIG_SOURCE: /rig
+      RUSTUP_TOOLCHAIN: 1.97.1-x86_64-unknown-linux-gnu
+      OPENAI_BASE_URL: ${RIG_BASE_URL:-http://47.120.70.16:6024/v1}
+      OPENAI_API_KEY: ${RIG_API_KEY:-sk-local-qwen4-placeholder}
+    command: ["/rig/target/debug/rustlin-gateway"]
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8787; printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; grep -q "\"ok\":true" <&3'
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  # A per-host proxy receives one internal node endpoint. Other hosts cannot
+  # resolve this Compose project's Docker DNS names, so the edge proxy talks
+  # to these node endpoints on the LAN. It also balances the local replicas.
+  rustlin-node-proxy:
+    profiles: ["gateway"]
+    image: ${RIG_IMAGE:-rig-env:1.97.1}
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${RUSTLIN_CLUSTER_NODE_BIND:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_NODE_PORT:-8788}:8787"
+    volumes:
+      - ${RUSTLIN_CLUSTER_REPO_DIR:?run through rustlin-cluster.sh}:/rig
+      - rigtarget:/rig/target
+    working_dir: /rig
+    environment:
+      RUSTLIN_PROXY_LISTEN: 0.0.0.0:8787
+      RUSTLIN_PROXY_UPSTREAM: rustlin-gateway:8787
+    command: ["/rig/target/debug/rustlin-proxy"]
+    depends_on:
+      rustlin-gateway:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8787; printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; grep -q "\"ok\":true" <&3'
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+  # ---- role: edge --------------------------------------------------------
+  # The only public gateway port. RUSTLIN_PROXY_UPSTREAM is a comma-separated
+  # list of node endpoints (one per gateway host), refreshed every 2 seconds.
+  rustlin-proxy:
+    profiles: ["edge"]
+    image: ${RIG_IMAGE:-rig-env:1.97.1}
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${RUSTLIN_CLUSTER_EDGE_BIND:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_EDGE_PORT:-8787}:8787"
+    volumes:
+      - ${RUSTLIN_CLUSTER_REPO_DIR:?run through rustlin-cluster.sh}:/rig
+      - rigtarget:/rig/target
+    working_dir: /rig
+    environment:
+      RUSTLIN_PROXY_LISTEN: 0.0.0.0:8787
+      RUSTLIN_PROXY_UPSTREAM: ${RUSTLIN_CLUSTER_PROXY_UPSTREAMS:?run through rustlin-cluster.sh}
+    command: ["/rig/target/debug/rustlin-proxy"]
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - 'exec 3<>/dev/tcp/127.0.0.1/8787; printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; grep -q "\"ok\":true" <&3'
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    logging: *default-logging
+
+volumes:
+  rigtarget:
+    external: true
+  rigregistry:
+    external: true
+  rustlin-postgres-data:
+    external: true
+    name: ${RUSTLIN_CLUSTER_DATA_PREFIX:-rustlin}-postgres-data
+  rustlin-redis-data:
+    external: true
+    name: ${RUSTLIN_CLUSTER_DATA_PREFIX:-rustlin}-redis-data
+  rustlin-righome:
+    name: ${RUSTLIN_CLUSTER_DATA_PREFIX:-rustlin}-node-righome
+    driver: local
+    driver_opts:
+      type: nfs
+      o: "addr=${RUSTLIN_CLUSTER_NFS_ADDRESS:?run through rustlin-cluster.sh},rw,nfsvers=${RUSTLIN_CLUSTER_NFS_VERSION:-4},hard,timeo=600,retrans=2"
+      device: ":${RUSTLIN_CLUSTER_NFS_EXPORT:?run through rustlin-cluster.sh}"
