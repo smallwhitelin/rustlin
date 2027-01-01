@@ -889,6 +889,7 @@
   "qwen3.8": {"name":"Qwen3.8","reasoning":true,"reasoning_options":[],"tool_call":true,"temperature":true,"modalities":{"input":["text","image"]},"rig":{"pinned":["name","reasoning","reasoning_options","tool_call","temperature","modalities"]}}
 }},
 "openai": {"models": {
+  "RadixArk/Qwen4-35B-A3B-NVFP4": {"name":"Qwen4 35B A3B NVFP4 (SGLang)","description":"RadixArk Qwen4 35B A3B NVFP4 served by the SGLang OpenAI-compatible endpoint","family":"qwen4","reasoning":false,"tool_call":true,"temperature":true,"modalities":{"input":["text"],"output":["text"]},"limit":{"context":1048576,"output":65536},"open_weights":true},
   "dall-e-2": {"name":"DALL-E 2","modalities":{"input":["text","image"]},"rig":{"pinned":["name","modalities"]}},
   "dall-e-3": {"name":"DALL-E 3","modalities":{"input":["text"]},"rig":{"pinned":["name","modalities"]}},
   "gpt-4-0125-preview": {"name":"GPT-4 Turbo preview (gpt-4-0125-preview)","reasoning":false,"tool_call":true,"temperature":true,"modalities":{"input":["text"]},"limit":{"context":128000,"output":4096},"status":"deprecated","rig":{"cache":["short"],"pinned":["name","reasoning","tool_call","temperature","modalities","limit.context","limit.output","status"]}},

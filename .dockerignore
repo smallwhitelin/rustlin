@@ -1,0 +1,3 @@
+# The Dockerfile only sets up the toolchain; source is bind-mounted at run time.
+*
+!Dockerfile

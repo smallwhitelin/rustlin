@@ -1,3 +1,81 @@
+# rustlin
+
+**rustlin** 是 [rig](https://github.com/0xPlaygrounds/rig) 的修改版（fork），基于 rig `v0.48.0-rc.5`（上游 commit `55796a7`）。
+它沿用上游的 crate 名与命令名 `rig`，在原有 Rust AI agent 框架和 terminal coding agent 之上，
+增加了 Docker 运行环境、一键重建脚本，以及 qwen4（SGLang）OpenAI 兼容端点配置。
+
+## 相对上游的修改
+
+| 文件 | 改动 |
+| --- | --- |
+| `Dockerfile`、`.dockerignore` | 新增环境镜像 `rig-env:1.97.1`：`FROM rust:1.97.1-slim`，内置 rsproxy cargo 镜像配置；`ENV RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-gnu`、`RIG_HOME=/righome`、`RIG_SOURCE=/rig`。 |
+| `rig-run.sh` | 新增 `docker run` 封装：把源码 bind mount 到 `/rig`，挂 `rigtarget` / `rigregistry` / `righome` 三个 docker 卷，设置 `OPENAI_API_KEY`、`OPENAI_BASE_URL`，默认 `-m openai/RadixArk/Qwen4-35B-A3B-NVFP4`。 |
+| `rig-rebuild.sh` | 新增一键重建脚本：`docker build` → `cargo build -p rig` → `rig build` → `rig-run.sh "$@"`。 |
+| `crates/rig-core/src/catalog/models.json` | `openai` 供应商下新增模型条目 `RadixArk/Qwen4-35B-A3B-NVFP4`（Qwen4 35B A3B NVFP4，SGLang；context 1048576、output 65536、支持 tool_call）。 |
+| `README-DOCKER.md` | 新增 Docker 运行/重建的详细中文说明。 |
+| `README.md` | 本文件：rustlin 说明 + 上游 rig README。 |
+
+## 快速开始（Docker）
+
+仓库在服务器上（源码 `/home/zero/rig`）：
+
+```bash
+# 改完源码后：一键重建并运行
+~/rig-rebuild.sh -p "你的任务"          # 单次问答（headless）
+~/rig-rebuild.sh -p --json "你的任务"    # JSON lines
+~/rig-rebuild.sh                        # 交互式会话
+
+# 直接运行（不会显式重建；launcher 会自己 Build the agent if needed）
+~/rig-docker.sh -p "你的任务"
+```
+
+家目录里的 `~/rig-rebuild.sh`、`~/rig-docker.sh` 是指向本仓库 `rig-rebuild.sh` / `rig-run.sh` 的符号链接。
+两个脚本都用 `readlink -f "$0"` 定位仓库目录，所以从任意目录执行都可以。
+
+构建环境镜像：
+
+```bash
+cd /home/zero/rig
+docker build -t rig-env:1.97.1 .
+```
+
+### 默认端点 / 模型
+
+| 项 | 值 |
+| --- | --- |
+| 模型 | `openai/RadixArk/Qwen4-35B-A3B-NVFP4` |
+| Endpoint | `http://47.120.70.16:6024/v1`（SGLang，OpenAI-compatible） |
+| API Key | `sk-local-qwen4-placeholder` |
+| 工具链 | Rust 1.97.1（`rust:1.97.1-slim`） |
+
+可用环境变量覆盖：`RIG_MODEL`、`RIG_BASE_URL`、`RIG_API_KEY`、`RIG_IMAGE`。
+命令行自己带 `-m` / `--model` 时，`rig-run.sh` 不会再添默认模型。
+
+### 改源码后的流程
+
+1. 直接改 `/home/zero/rig` 下的源码（bind mount 进容器 `/rig`，实时生效）。
+2. `~/rig-rebuild.sh [rig 参数]`：`docker build`（有缓存）→ `cargo build -p rig`（launcher）→ `rig build`（agent）→ 运行。
+3. 只改 agent 侧代码（`rig-harness`、`rig-basics`、`rig-tui`、plugins …）时可以不显式重建 launcher，
+   `rig-run.sh` 启动时 launcher 自己也会 “Build the agent if needed” 增量编译。
+
+## Docker 卷
+
+| docker 卷 | 容器内 | 内容 |
+| --- | --- | --- |
+| `rigtarget` | `/rig/target` | cargo target：launcher 编译产物 |
+| `rigregistry` | `/usr/local/cargo/registry` | cargo registry 缓存（rsproxy） |
+| `righome` | `/righome`（`RIG_HOME`） | agent 构建缓存/暂存、`sessions/`、`build.log` |
+
+> 卷里是编译缓存和 agent/会话数据，不要用 `docker volume rm` / `docker system prune --volumes` 清理。
+
+更多细节（手工进容器、构建日志、退出码）见 [README-DOCKER.md](README-DOCKER.md)。
+
+---
+
+## 上游 rig README
+
+> 以下为上游 rig 的 README 原文（[0xPlaygrounds/rig](https://github.com/0xPlaygrounds/rig)，MIT License）。
+
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark) and (prefers-reduced-motion: reduce)" srcset="img/pixel-logo/blade-zoom-dark-still.webp">
