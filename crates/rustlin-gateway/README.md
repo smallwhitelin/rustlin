@@ -7,12 +7,14 @@
 
 网关以多个无状态副本运行（每台 gateway 主机默认 2 个）。当前生产由仓库根目录的
 `rustlin-cluster.sh` 通过 SSH 管理彼此独立的 Docker Compose 项目：infra 项目的 PostgreSQL
-和 Redis 是共享后端；每个 gateway 主机跑副本和一个本机 `rustlin-node-proxy`；edge 项目的
-`rustlin-proxy` 监听 8787，把连接分发到所有节点。所有节点经 NFS 挂载同一份
-`/righome`（含 `users/`、模板、skills、`bin/good` 和历史会话）。短期凭据和跨主机/副本的每用户
-执行锁在 Redis，账户和长期 refresh 会话在 PostgreSQL。完整的机器角色、首次部署和加机器步骤见
-仓库根目录的 `README-DOCKER.md`；旧同机 `compose.yaml`/`~/rustlin-gateway.sh` 仍保留作单机路径，
-当前集群不要和它同时启动。
+和 Redis 是共享后端；每个 gateway 主机跑副本和一个本机 Caddy（服务名仍为
+`rustlin-node-proxy`）；edge 项目的 Caddy（服务名仍为 `rustlin-proxy`）监听 8787，把每个 HTTP
+请求按 `least_conn` 分给各节点。两层都主动检查 `/healthz`、对 SSE 立即 flush；运行中的 Caddy
+镜像默认是 `caddy:2.8-alpine`，不是旧同机路径的自编 L4 `rustlin-proxy`。所有节点经 NFS
+挂载同一份 `/righome`（含 `users/`、模板、skills、`bin/good` 和历史会话）。短期凭据和
+跨主机/副本的每用户执行锁在 Redis，账户和长期 refresh 会话在 PostgreSQL。完整的机器角色、
+首次部署和加机器步骤见仓库根目录的 `README-DOCKER.md`；旧同机
+`compose.yaml`/`~/rustlin-gateway.sh` 仍保留作单机路径，当前集群不要和它同时启动。
 
 ## 快速开始（多主机 Compose 集群）
 
@@ -125,7 +127,8 @@ curl -sS -X POST http://127.0.0.1:8787/api/auth/refresh \
 公开。依次对 PostgreSQL 执行 `SELECT 1`、对 Redis `PING`，两者都正常才返回
 `200 {"ok":true,"instance":"<实例标识>"}`；任一个不可用返回 `503 auth_unavailable`。
 实例标识取 `RUSTLIN_INSTANCE_ID`，没有时取容器的 `HOSTNAME`，都没有时为 `unknown`，可用来
-观察负载均衡实际命中了哪些副本。Compose 的 gateway 和 proxy healthcheck 都调用此端点。
+观察负载均衡实际命中了哪些副本。Compose 的 gateway 与两层 Caddy（node/edge）healthcheck
+都调用此端点。
 
 ### `POST /api/users`
 
@@ -241,9 +244,10 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
   有需要可用 `FLUSHDB` 清 Redis。当前**没有管理员吊销/删除账户的 HTTP 接口**；不要手工改 Redis
   key 来代替正常 refresh/logout。旧的 `.accounts/*.json` 文件账户机制已移除，本版不自动迁移旧账户。
 - **限制**：`POST /api/users` 是开放注册，没有邮箱验证、管理员审批或注册限流；没有手机号/密码
-  登录或找回入口；没有管理员批量吊销。HTTP 还没有 TLS，上公网前必须有 HTTPS 终止、注册/请求
-  限速和防火墙。不要把 PostgreSQL/Redis 或 NFS 端口发布到公网。单机多副本和逻辑双主机
-  Compose 已实测；真实物理多机限制与验证范围见下面的「横向扩容」和根目录 `README-DOCKER.md`。
+  登录或找回入口；没有管理员批量吊销。当前 Caddy 只监听明文 `:8787`（global `auto_https off`），
+  HTTP 还没有 TLS，上公网前必须有 HTTPS 终止、注册/请求限速和防火墙。不要把 PostgreSQL/Redis
+  或 NFS 端口发布到公网。单机多副本和逻辑双主机 Compose 已实测；真实物理多机限制与验证范围见
+  下面的「横向扩容」和根目录 `README-DOCKER.md`。
 
 ## 横向扩容（Docker Compose 多主机）
 
@@ -254,42 +258,58 @@ Docker daemon 和 Compose 项目，控制器通过 SSH 调用同一份 `compose.
 | 项目 | 主机 | 内容 |
 | --- | --- | --- |
 | `<prefix>-infra` | `RUSTLIN_CLUSTER_INFRA_HOST`（当前 `local`） | 唯一的 PostgreSQL 17、Redis 7.4，只在 infra 私网地址发布 5432/6379；NFS 导出 `/srv/rustlin/righome` |
-| `<prefix>-node-<N>` | `cluster.nodes` 每行一台 gateway 主机 | 每主机 `RUSTLIN_GATEWAY_REPLICAS` 个无状态 gateway（默认 2）＋本机 `rustlin-node-proxy`，只在该节点私网地址发布 8788 |
-| `<prefix>-edge` | `RUSTLIN_CLUSTER_EDGE_HOST`（当前 `local`） | `rustlin-proxy`，唯一公网入口 8787，上游为所有节点的 `<地址>:8788` |
+| `<prefix>-node-<N>` | `cluster.nodes` 每行一台 gateway 主机 | 每主机 `RUSTLIN_GATEWAY_REPLICAS` 个无状态 gateway（默认 2）＋本机 Caddy（服务名 `rustlin-node-proxy`），只在该节点私网地址发布 8788 |
+| `<prefix>-edge` | `RUSTLIN_CLUSTER_EDGE_HOST`（当前 `local`） | edge Caddy（服务名 `rustlin-proxy`），入口 8787，上游为所有节点的 `<地址>:8788` |
 
-入口链路：客户端 → edge:8787 → 每个节点一个上游 → 本机 `rustlin-gateway:8787` DNS 副本。
-`rustlin-proxy` 对每个入站 TCP 连接 round-robin；`RUSTLIN_PROXY_UPSTREAM` 支持**逗号分隔多个
-`host:port`**（去空白、忽略空项，解析结果去重后轮转，连接失败试下一个地址）。edge 的上游列表
-由控制器从 `cluster.nodes` 生成，每个 node-proxy 仍用默认 `rustlin-gateway:8787`。已建立的
-连接固定在一个上游，无 HTTP 级重试或主动健康摘除；扩缩容/实例重启断掉的 SSE/聊天不会自动
-重放，客户端重连继续。`/healthz` 与 `/api/me` 的 `instance` 是容器 HOSTNAME，用来确认实际
-命中几个副本/主机。
+入口链路：客户端 → edge Caddy `:8787` → 每个节点地址的 `:8788`（node Caddy）→ 本机
+`rustlin-gateway:8787` 副本。两层都是 Docker 中的 Caddy 2.8 HTTP 反向代理，配置由控制器生成到
+`.cluster/caddy/edge.Caddyfile`、`node-N.Caddyfile` 并只读挂载（勿手改）：
+
+- `lb_policy least_conn`，每个 HTTP 请求重新选择上游；**同一条 keep-alive 连接的多个请求也可
+  命中不同副本**，不再有“一条 TCP 连接固定在一个上游”的 L4 限制。SSE 请求一旦建立，由处理该
+  请求的副本完成整条流。
+- 主动检查 `GET /healthz`（间隔 1 秒、超时 1 秒、失败 1 次即摘除）；连接失败时
+  `lb_try_duration 3s`、`lb_try_interval 250ms`、`dial_timeout 500ms` 在窗口内重选。
+  `flush_interval -1` 立即转发 SSE 块。已发送/已开始的请求不会自动重放（`POST /api/chat`
+  尤其如此）；扩缩容或实例停止时已有 SSE/聊天连接会断，客户端用同一 session 重连。
+- edge 上游来自 `cluster.nodes` 的全部 `<地址>:8788`；node 上游来自该节点当前 gateway 副本 IP。
+  `scale N` 更新 node Caddyfile 并 `caddy reload` 热加载，不重建 gateway/Caddy 进程；`up` /
+  `up edge` 会重写并重建对应层。`/healthz` 与 `/api/me` 的 `instance` 是容器 HOSTNAME，用来
+  确认实际命中几个副本/主机。
 
 扩容时的共享状态：短期 access、撤销 family 标记和**每用户 lease** 在 Redis；用户/UID/refresh
 family 在 PostgreSQL；全部用户目录、模板、skills、历史会话、`bin/good` 在 infra 导出的同一
 NFS `/srv/rustlin/righome`，各节点将它挂为共享卷 `rustlin-node-righome` → `/righome`。副本
 之间的 `RUSTLIN_MAX_PER_USER` 由 Redis `SET NX PX 60000` 的 `rustlin:user-slot:*` lease 生效
-（15 秒续租，正常退出 CAS 释放，硬崩溃最迟 60 秒过期），不依赖 TCP 粘性。因此任意节点/副本
+（15 秒续租，正常退出 CAS 释放，硬崩溃最迟 60 秒过期），不依赖 HTTP/TCP 连接粘性。因此任意节点/副本
 都能用同一 access token 接同一 session；同用户跨主机串行，不同用户可并行。
 
 ### 配置和操作
 
 - `cluster.env`（由 `cluster.env.example` 复制）放 `RUSTLIN_CLUSTER_*` 放置/网络/NFS/SSH
   参数与 `RUSTLIN_GATEWAY_REPLICAS`；`.env` 继续放密钥、模型、gateway 调参。
+- 可选 `RUSTLIN_CLUSTER_CADDY_IMAGE`（默认 `caddy:2.8-alpine`）和
+  `RUSTLIN_CLUSTER_CADDY_PULL_FROM`（例如本机实测可用的
+  `docker.m.daocloud.io/library/caddy:2.8-alpine`）。控制器发现镜像缺失会 `docker pull`；指定
+  备用源时主拉取失败可 pull 该参考再 tag 成配置的镜像名。
 - `cluster.nodes` 每行 `<ssh-target|local> <私网地址>`；`add-node` 只追加该行，随后要在
   infra 主机重跑 `sudo ./rustlin-cluster.sh bootstrap-nfs`（更新 NFS 允许地址）再 `up`。
 - 控制器脚本命令：`check`、`up [infra|gateway|edge]`、`status`、`scale N`（1–64，写回
   `cluster.env` 的 `RUSTLIN_GATEWAY_REPLICAS`，**每台** gateway 主机变 N 个副本）、
   `add-node SSH_TARGET ADDR`、`stop`、`down`（保留卷）、`bootstrap-nfs`（infra、root）。
-  `up` 会在各 gateway 主机执行 `rustlin-gateway.sh build`（只编译，不启动旧 Compose），再用
-  独立项目 `up` 并等 healthy。脚本不同步源码：每台主机必须在同一绝对路径有同一版本仓库和
-  `rig-env:1.97.1` 镜像；改代码要分发到所有 gateway/edge 主机再 `up`。
+  `up` 会在各 gateway 主机执行 `rustlin-gateway.sh build`（只编译，不启动旧 Compose），确保
+  Caddy 镜像后先启动 gateway 副本，再按实际副本 IP 生成/校验 node Caddyfile 并启动 node Caddy；
+  最后生成/校验 edge Caddyfile 并启动 edge Caddy，等全部 healthy。edge 主机现在只跑 Caddy，
+  不挂源码/target，但仍要能看到 `compose.cluster.yaml` 和生成的配置；为简单可把同一仓库版本
+  分发到所有主机。脚本不同步源码：每台 gateway 主机必须在同一绝对路径有同一版本仓库和
+  `rig-env:1.97.1` 镜像；改 gateway 代码要分发到所有 gateway 主机再 `up`。
 - 首次或新增节点需要 infra 主机安装 `nfs-kernel-server`、`nfs-common`、`rsync`，gateway
   主机安装 NFSv4 客户端（通常 `nfs-common`）；只需私网开放 111/2049/mountd。NFS 导出用
   `rw,sync,no_subtree_check,no_root_squash`，只允许 `cluster.nodes` 地址和可选
   `RUSTLIN_CLUSTER_NFS_ALLOW`；`no_root_squash` 用于保留数值 UID/chown/0700 语义，不可对公网
   开放。PostgreSQL/Redis 无 TLS，只绑私网 `RUSTLIN_CLUSTER_INFRA_BIND`；node 的 8788 和 NFS
-  也只应留在私网。当前 proxy 不做 TLS，上公网仍要前置 HTTPS。
+  也只应留在私网。当前 Caddy 只开明文 `:8787`（global `auto_https off`），不做 TLS，上公网
+  仍要前置 HTTPS。
 - 首次迁移的种子可用旧 `righome` 卷：
   `sudo RUSTLIN_CLUSTER_NFS_SEED_FROM=/var/lib/docker/volumes/righome/_data ./rustlin-cluster.sh bootstrap-nfs`。
   只在导出目录为空时复制并保留数值属主；已有数据不覆盖。若旧单机扩容版 `rustlin-users` 卷
@@ -305,21 +325,31 @@ NFS `/srv/rustlin/righome`，各节点将它挂为共享卷 `rustlin-node-righom
 
 ### 实测范围
 
-- 单 gateway 主机（2 副本）**87 项**黑盒检查通过：副本分布、NFS 用户目录和 UID/0700、同
-  session 跨副本续聊、SSE、跨副本 lease 串行/不同用户并行、refresh 轮换和重放整族撤销、
-  `scale 2→3→2`、停一个副本/节点 proxy 的恢复。
-- 临时**双逻辑 gateway 主机**（同 aibox 的 `192.168.10.37/32` 地址别名 + 回环 SSH 模拟，
-  每节点 2 副本，共 4 个）**61 项**通过：edge 把连接分到 4 个实例；每 node-proxy 只分发本机；
-  node1 写文件后 node2 同 session 续聊；跨节点 lease 互斥、其他用户并行；node2 换 refresh
-  后 node1 重放旧 refresh 撤销整族；`scale 3→2` 得 6→4 副本；停一个远端 gateway 或 node2
-  proxy 时 edge 继续成功并恢复。随后恢复成 1 台 gateway 主机 ×2 副本、库/Redis/用户目录为空。
-- **限制**：第二台是同一物理机/同一 Docker daemon/kernel 上的逻辑节点，验证了 SSH+Compose
-  控制面、两套节点项目、跨私网地址路由和 NFS 客户端挂载，不验证独立物理机网络、断电、跨机
-  NFSv4/UID 映射或真实故障；在声称生产多机前必须用真实第二主机复测。此前同机副本版通过
-  **105 项**，DSH 独立复验 **160/0**；单实例版 DSH 最终 **345/345**。
-- 旧路径 `compose.yaml` + `~/rustlin-gateway.sh`（同一 Docker network 中的 gateway 副本、
-  `rustlin-proxy`、PG、Redis、卷 `rustlin-users`）保留可用；命令 `start/build/scale/status/logs/
-  restart/stop/down`，`scale` 写 `.env` 的副本数。它不是现在的集群部署方式。
+- 当前 Caddy L7 版：lead 在单 gateway 主机（2 副本）通过 **104 项**黑盒检查，在临时双逻辑
+  gateway 主机（4 副本）通过 **80 项**。覆盖两层 Caddy 的同 keep-alive 连接多请求分发、
+  `/api/me` 与 `/healthz` 的副本分布、NFS 目录 UID/0700、跨副本/跨节点同 session 续聊、
+  经 edge 的 SSE `start/text/done` 提前递送（非缓冲）、Redis 跨副本租约与不同用户并行、
+  refresh 轮换/重放整族撤销、单节点 `scale 2→3→2`、双节点每台 `2→3→2`（4→6→4）的
+  配置更新与 `caddy reload`、停一个 gateway 或 node Caddy 后继续 200 并恢复。终态恢复成
+  1 个 gateway 主机 ×2 副本、库/Redis/用户目录为空。
+- 独立 DSH 子代理从干净基线复验 **250 项通过 / 0 失败**（baseline 5、topology 23、
+  keepalive_edge 4、keepalive_node 4、users 42、isolation 27、session 10、SSE 12、lease 19、
+  tokens 26、scale 34、failover 23、cleanup 9、final 12）。包括 3 个用户与 0700 NFS 权限、
+  每层同连接 30 个请求按请求分布（edge 15/15，node 17/13）、SSE 首事件 63.4ms/文字
+  9530.8ms/done 9549.7ms（跨度 9486ms）、lease TTL 约 60s 及跨副本阻塞、refresh 重放撤销、
+  `scale 2→3→2`（7.84s / 2.66s）、停 gateway 后 181 次 `/healthz` 全 200 与约 5.11s 恢复；
+  最后 6 容器 healthy、2 副本、PG 0/0、Redis 0、用户目录空。DSH 记录切换首个请求 758.4ms
+  尾延迟（其余 p95 8.9ms，均 HTTP 200），`caddy reload` 有非致命 Caddyfile 未格式化 warning。
+- **限制**：双节点是同一 aibox、同一 Docker daemon/内核上通过 `192.168.10.37/32` 地址别名+
+  回环 SSH 模拟的**逻辑** gateway 主机，不是独立物理机/VM；它验证了 SSH+Compose 控制面、
+  两套节点项目、跨私网地址路由和同机 NFS 客户端挂载，不验证真实跨机网络、断电、跨内核
+  NFSv4/UID 映射或真实基础设施故障。并发 refresh 竞态、自然 TTL 到期、进程崩溃中请求恢复
+  和长时间压力测试未测；在声称生产多机前必须用真实第二主机复测。PG/Redis/NFS 仍单点，
+  Caddy 目前只监听明文 `:8787`（无 HTTPS），node 8788、PG/Redis、NFS 端口必须留私网。
+- 历史：之前 L4 多主机版 lead 87/61、DSH 165/0；同机扩容版 105/160（DSH）；单实例版
+  DSH 345/345。旧路径 `compose.yaml` + `~/rustlin-gateway.sh`（同一 Docker network 中的
+  gateway 副本、自编 L4 `rustlin-proxy`、PG、Redis、卷 `rustlin-users`）保留可用，但不再
+  是当前集群部署方式；当前使用 `compose.cluster.yaml`、`rustlin-cluster.sh` 与 Docker Caddy。
 
 ## 环境变量
 
@@ -355,13 +385,17 @@ NFS `/srv/rustlin/righome`，各节点将它挂为共享卷 `rustlin-node-righom
 gateway 进程）：`PREFIX`/`DATA_PREFIX`、`INFRA_HOST`/`EDGE_HOST`、`INFRA_ADDRESS`/`INFRA_BIND`、
 `POSTGRES_PORT`/`REDIS_PORT`、`NFS_ADDRESS`/`NFS_EXPORT`/`NFS_VERSION`、`NODE_PORT`、
 `EDGE_BIND`/`EDGE_PORT`、`SSH_PORT`/`SSH_KEY`、`REPO_DIR`/`STATE_DIR`、`NFS_SEED_FROM`/
-`NFS_ALLOW` 以及上面的 `RUSTLIN_GATEWAY_REPLICAS`。默认值/注释见根部 `cluster.env.example`；
-控制器生成各主机 `.cluster/runtime.env`（600），不要手改。
+`NFS_ALLOW`、`CADDY_IMAGE`/`CADDY_PULL_FROM` 以及上面的 `RUSTLIN_GATEWAY_REPLICAS`。默认值/注释
+见根部 `cluster.env.example`；控制器生成各主机 `.cluster/runtime.env`（600），不要手改。
 
-`rustlin-proxy` 这个独立二进制读 `RUSTLIN_PROXY_LISTEN`（默认 `0.0.0.0:8787`）和
-`RUSTLIN_PROXY_UPSTREAM`（默认 `rustlin-gateway:8787`）。上游可以是逗号分隔的多个
-`host:port`；edge 的上游列表由 `rustlin-cluster.sh` 从 `cluster.nodes` 生成，node-proxy 和旧
-同机 Compose 使用默认的单主机名解析，不要求改 `.env`。
+当前集群的两层入口是 Docker Caddy，不再使用自编 `rustlin-proxy`：控制器生成
+`.cluster/caddy/edge.Caddyfile` 和 `node-N.Caddyfile`，用 `caddy validate` 预检，node 层用
+`caddy reload` 热加载。该镜像由 `CADDY_IMAGE` 选择、缺失时自动 pull（或从 `CADDY_PULL_FROM`
+拉取后 tag），见上条。
+
+旧同机 Compose 的自编 `rustlin-proxy` 二进制仍读 `RUSTLIN_PROXY_LISTEN`（默认
+`0.0.0.0:8787`）和 `RUSTLIN_PROXY_UPSTREAM`（默认 `rustlin-gateway:8787`）；上游也支持逗号
+分隔的多个 `host:port`。这条 legacy 路径和旧同机 Compose 不参与当前 Caddy 集群。
 
 ## 旧同机 Compose 部署（`compose.yaml`，保留；当前集群不用）
 
@@ -440,7 +474,13 @@ refresh 过期行保留与后台清理、同一 family 的并发 refresh/logout 
 断言过严（rig 给 shell 自动注入的编辑器分页默认环境变量、以及 rig 会从工具子环境移除
 `RIG_SESSION` 的既有安全设计），经实际 agent 进程环境和补充探针 13 项确认均不是网关缺陷。
 
-本轮横向扩容版本在同一台服务器上另做了 **105 项真实黑盒检查，105 通过 / 0 失败**：
+当前 Caddy L7 版的实测结果：lead 单 gateway 主机（2 副本）**104/0**、临时双逻辑 gateway
+主机（4 副本）**80/0**；独立 DSH 子代理从干净基线复验当前部署 **250 通过 / 0 失败**。
+关键是两层 Caddy 在同一条 keep-alive 连接上按 HTTP 请求分布到副本；SSE 的 start 先到、
+text/done 随生成到达（不是整包缓冲）；扩缩容只重写 node Caddyfile 并 reload；Redis/PG/NFS
+和认证逻辑未改。详细类别、数字与限制见上一节“实测范围”和 `README-DOCKER.md`。
+
+历史：同机 L4 扩容版在同一台服务器上另做了 **105 项真实黑盒检查，105 通过 / 0 失败**：
 经 proxy 看 `instance`、创建 UID 20001/20002 用户并核对共享卷权限、`scale 2→3→2` 后旧 token
 和聊天仍可用、两个副本上的同一 session 续聊、经 proxy 的 SSE、Redis lease 的跨副本串行与
 跨用户并行、stale lease 过期后的等待恢复、停一个副本时 proxy 继续 200 且恢复后重新分发，以及
@@ -452,7 +492,7 @@ Redis lease 有界 TTL 与约 15 秒续租、同用户跨副本串行且不同�
 SSE、`scale 2→3→2`、停一个副本时 proxy 连续 200 以及恢复后重新分流；最终仍为 2 副本
 healthy 且库/Redis/用户目录为空。
 
-多主机 Compose 版在同一台 aibox 上通过 **87 项单节点黑盒检查**（1 个 gateway 主机×2 副本，
+历史 L4 多主机 Compose 版在同一台 aibox 上通过 **87 项单节点黑盒检查**（1 个 gateway 主机×2 副本，
 `scale 2→3→2`、NFS 共享用户目录、跨副本会话续聊与 SSE、lease 串行、refresh 轮换/重放、
 停副本和 node-proxy 恢复）和 **61 项双逻辑节点检查**（`192.168.10.37/32` 地址别名+回环 SSH
 第二节点，共 4 副本；跨节点文件/会话、跨节点 lease、refresh 整族撤销、`scale 3→2` 得 6→4
@@ -462,7 +502,7 @@ healthy 且库/Redis/用户目录为空。
 物理多机验收。infra 的 PostgreSQL/Redis/NFS 仍是单点；详细架构和首次部署/加主机步骤见
 根目录 `README-DOCKER.md` 和 `cluster.env.example`/`cluster.nodes.example`。
 
-随后独立的 DSH 子代理从干净基线完整复验当前部署：**165 项通过 / 0 失败**（baseline 24、
+该版由独立 DSH 子代理从干净基线复验：**165 项通过 / 0 失败**（baseline 24、
 users 27、NFS 16、isolation 6、replicas 6、chat 7、SSE 6、mutex 10、tokens 19、scale 19、
 failure 7、cleanup 7、final 11）。它在 3 个临时用户上验证了 token/TTL/UID 和 0700 NFS 权限、
 两副本 `/api/me` 与跨副本同 session 续聊、经 edge 的 SSE、Redis lease 的跨副本串行和其它用户

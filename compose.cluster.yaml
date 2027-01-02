@@ -2,7 +2,7 @@
 #
 # This file is applied with one profile per role, normally through
 # rustlin-cluster.sh. Every host runs its own Docker daemon and Compose
-# project. The stateful services, gateway nodes and public proxy can be
+# project. The stateful services, gateway nodes and Caddy reverse proxies can be
 # placed on the same host (a one-host cluster) or on different hosts.
 #
 # No top-level project name: the controller passes a stable project name so
@@ -119,33 +119,33 @@ services:
       start_period: 10s
     logging: *default-logging
 
-  # A per-host proxy receives one internal node endpoint. Other hosts cannot
-  # resolve this Compose project's Docker DNS names, so the edge proxy talks
-  # to these node endpoints on the LAN. It also balances the local replicas.
+  # Per-host Caddy HTTP reverse proxy. It balances requests (not connections)
+  # across the gateway replicas in this Compose project and health-checks each
+  # replica's /healthz. Caddy is started only through docker compose, by the
+  # generated Caddyfile and RUSTLIN_CLUSTER_CADDY_IMAGE below.
   rustlin-node-proxy:
     profiles: ["gateway"]
-    image: ${RIG_IMAGE:-rig-env:1.97.1}
+    image: ${RUSTLIN_CLUSTER_CADDY_IMAGE:-caddy:2.8-alpine}
     restart: unless-stopped
     init: true
     ports:
       - "${RUSTLIN_CLUSTER_NODE_BIND:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_NODE_PORT:-8788}:8787"
     volumes:
-      - ${RUSTLIN_CLUSTER_REPO_DIR:?run through rustlin-cluster.sh}:/rig
-      - rigtarget:/rig/target
-    working_dir: /rig
-    environment:
-      RUSTLIN_PROXY_LISTEN: 0.0.0.0:8787
-      RUSTLIN_PROXY_UPSTREAM: rustlin-gateway:8787
-    command: ["/rig/target/debug/rustlin-proxy"]
+      - ${RUSTLIN_CLUSTER_CADDY_DIR:?run through rustlin-cluster.sh}:/etc/caddy:ro
+    command:
+      - caddy
+      - run
+      - --config
+      - /etc/caddy/${RUSTLIN_CLUSTER_NODE_CADDY_FILE:?run through rustlin-cluster.sh}
+      - --adapter
+      - caddyfile
     depends_on:
       rustlin-gateway:
         condition: service_healthy
     healthcheck:
       test:
-        - CMD
-        - bash
-        - -c
-        - 'exec 3<>/dev/tcp/127.0.0.1/8787; printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; grep -q "\"ok\":true" <&3'
+        - CMD-SHELL
+        - 'wget -qO- http://127.0.0.1:8787/healthz | grep -q ''"ok":true'''
       interval: 10s
       timeout: 3s
       retries: 5
@@ -153,29 +153,28 @@ services:
     logging: *default-logging
 
   # ---- role: edge --------------------------------------------------------
-  # The only public gateway port. RUSTLIN_PROXY_UPSTREAM is a comma-separated
-  # list of node endpoints (one per gateway host), refreshed every 2 seconds.
+  # The only public gateway port. Caddy balances HTTP requests across all
+  # per-host node endpoints (from cluster.nodes) and health-checks them.
   rustlin-proxy:
     profiles: ["edge"]
-    image: ${RIG_IMAGE:-rig-env:1.97.1}
+    image: ${RUSTLIN_CLUSTER_CADDY_IMAGE:-caddy:2.8-alpine}
     restart: unless-stopped
     init: true
     ports:
       - "${RUSTLIN_CLUSTER_EDGE_BIND:?run through rustlin-cluster.sh}:${RUSTLIN_CLUSTER_EDGE_PORT:-8787}:8787"
     volumes:
-      - ${RUSTLIN_CLUSTER_REPO_DIR:?run through rustlin-cluster.sh}:/rig
-      - rigtarget:/rig/target
-    working_dir: /rig
-    environment:
-      RUSTLIN_PROXY_LISTEN: 0.0.0.0:8787
-      RUSTLIN_PROXY_UPSTREAM: ${RUSTLIN_CLUSTER_PROXY_UPSTREAMS:?run through rustlin-cluster.sh}
-    command: ["/rig/target/debug/rustlin-proxy"]
+      - ${RUSTLIN_CLUSTER_CADDY_DIR:?run through rustlin-cluster.sh}:/etc/caddy:ro
+    command:
+      - caddy
+      - run
+      - --config
+      - /etc/caddy/edge.Caddyfile
+      - --adapter
+      - caddyfile
     healthcheck:
       test:
-        - CMD
-        - bash
-        - -c
-        - 'exec 3<>/dev/tcp/127.0.0.1/8787; printf "GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n" >&3; grep -q "\"ok\":true" <&3'
+        - CMD-SHELL
+        - 'wget -qO- http://127.0.0.1:8787/healthz | grep -q ''"ok":true'''
       interval: 10s
       timeout: 3s
       retries: 5
