@@ -103,9 +103,9 @@ Docker 里的 Caddy 2.8 HTTP 反向代理；下一步只需 `./rustlin-cluster.s
 | --- | --- | --- | --- |
 | `rustlin-infra` | `RUSTLIN_CLUSTER_INFRA_HOST`（当前为 `local`） | `rustlin-postgres` 绑定宿主私网 `RUSTLIN_CLUSTER_INFRA_BIND:5432`，`rustlin-redis` 绑定 `…:6379`；不发布到公网 | 卷 `rustlin-postgres-data`、`rustlin-redis-data`；以及 infra 主机上的 NFS 导出 `/srv/rustlin/righome` |
 | `rustlin-node-1`、`rustlin-node-2`、… | 每行 `cluster.nodes` 对应一台 gateway 主机 | 每台默认 2 个无状态 `rustlin-gateway` 副本；该节点自己的 `rustlin-node-proxy`（服务名保留，镜像是 Caddy）监听 `<节点地址>:8788`，HTTP 反向代理本机 `rustlin-gateway:8787` | 通过 NFS 把 infra 的 `/srv/rustlin/righome` 挂成共享卷 `rustlin-node-righome` → `/righome`（含 `users/`、模板、skills、`bin/good`、会话）；各主机自己的 `rigtarget`/`rigregistry` 只做编译缓存；Caddy 只读挂 `.cluster/caddy` |
-| `rustlin-edge` | `RUSTLIN_CLUSTER_EDGE_HOST`（当前为 `local`） | `rustlin-proxy`（服务名保留，镜像是 Caddy）公网入口 `RUSTLIN_CLUSTER_EDGE_BIND:8787`，例如 `0.0.0.0:8787`；上游是各节点的 `<地址>:8788` | 无状态，只读挂生成的 `edge.Caddyfile`；不挂源码/`rigtarget`，不存用户状态 |
+| `rustlin-edge` | `RUSTLIN_CLUSTER_EDGE_HOST`（当前为 `local`） | `rustlin-proxy`（服务名保留，镜像是 Caddy）公网入口 `RUSTLIN_CLUSTER_EDGE_BIND:8090`，例如 `0.0.0.0:8090`；上游是各节点的 `<地址>:8788` | 无状态，只读挂生成的 `edge.Caddyfile`；不挂源码/`rigtarget`，不存用户状态 |
 
-流量路径：客户端 → edge Caddy `:8787` → 各节点的 `节点地址:8788`（该节点的 node Caddy）→
+流量路径：客户端 → edge Caddy `:8090` → 各节点的 `节点地址:8788`（该节点的 node Caddy）→
 本机 gateway 副本 `rustlin-gateway:8787`。两层都是运行在 Docker 里的 Caddy 2.8（HTTP 反向
 代理，不是旧同机版的自编 L4 `rustlin-proxy`）：
 
@@ -124,7 +124,7 @@ Docker 里的 Caddy 2.8 HTTP 反向代理；下一步只需 `./rustlin-cluster.s
   HTTP 连接粘性。`/healthz`、`/api/me` 中的 `instance` 是 gateway 容器的 HOSTNAME，可确认
   请求实际命中哪些副本。
 
-只应公开 edge 的 8787（以及以后放在它前面的 HTTPS 入口）。node 的 8788、PostgreSQL 5432、
+只应公开 edge 的 8090（以及以后放在它前面的 HTTPS 入口）。node 的 8788、PostgreSQL 5432、
 Redis 6379、NFS 的 111/2049/mountd 都只给私网/安全组内互通。gateway 通过私网地址访问共享
 PostgreSQL/Redis，`DATABASE_URL`/`REDIS_URL` 没有 TLS，Redis/Postgres 也没有发布到公网——这是
 当前可信私网部署的前提。gateway 的 agent 子进程已做环境白名单清洗，不会继承这些密码。
@@ -137,7 +137,7 @@ PostgreSQL/Redis，`DATABASE_URL`/`REDIS_URL` 没有 TLS，Redis/Postgres 也没
 | 文件 | 作用 |
 | --- | --- |
 | `.env`（从 `.env.example` 复制） | `POSTGRES_PASSWORD`、`REDIS_PASSWORD`、模型端点、TTL/并发/超时等；权限 600，不入 git |
-| `cluster.env`（从 `cluster.env.example` 复制） | `RUSTLIN_CLUSTER_PREFIX`/`_DATA_PREFIX`（默认都 `rustlin`）、infra/edge 主机（`local` 或 SSH 目标）、`INFRA_ADDRESS/BIND`、PG/Redis 端口、NFS 地址/导出路径/版本、每节点端口 8788、edge bind/port、`RUSTLIN_GATEWAY_REPLICAS`、可选 SSH 端口/密钥、仓库路径和状态目录 |
+| `cluster.env`（从 `cluster.env.example` 复制） | `RUSTLIN_CLUSTER_PREFIX`/`_DATA_PREFIX`（默认都 `rustlin`）、infra/edge 主机（`local` 或 SSH 目标）、`INFRA_ADDRESS/BIND`、PG/Redis 端口、NFS 地址/导出路径/版本、每节点端口 8788、edge bind/port（默认 8090）、`RUSTLIN_GATEWAY_REPLICAS`、可选 SSH 端口/密钥、仓库路径和状态目录 |
 | `cluster.nodes`（从 `cluster.nodes.example` 复制） | 每行 `<ssh-target\|local> <私网地址>`；当前只有 `local 192.168.10.36`。地址用于 edge 访问该节点的 8788，并自动加入 NFS 允许列表 |
 | `.cluster/runtime.env` | 控制器从 `.env`、`cluster.env` 生成，权限 600，含拼好的密码连接串；不要手改或提交 |
 | `.cluster/caddy/edge.Caddyfile`、`node-N.Caddyfile` | 控制器从 `cluster.nodes`、当前 gateway 副本 IP 生成的 Caddy HTTP 配置（`least_conn`、主动 `/healthz`、SSE flush）；Caddy 容器只读挂载，勿手改，改配置后跑 `up` 或 `scale N` |
@@ -220,7 +220,7 @@ gateway 挂掉时，node Caddy 会根据 `/healthz` 主动摘除它；node Caddy
 它挂了整个集群不可用；本方案没有做数据库/NFS 高可用，也没有备用控制器。规模更大时应把
 PG/Redis 换托管高可用服务、NFS 换具备同样数值 UID/GID、chown、锁和原子替换语义的共享存储
 （或按用户分片并固定路由），并放在有 HTTPS 终止和高可用的入口之后。当前 Caddy 只开明文
-`:8787`（global `auto_https off`），上公网仍须在前置入口做 HTTPS。
+`:8090`（global `auto_https off`），上公网仍须在前置入口做 HTTPS。
 
 ### 验收记录与本轮边界（2027-01-02，Caddy L7 版）
 
@@ -238,6 +238,11 @@ PG/Redis 换托管高可用服务、NFS 换具备同样数值 UID/GID、chown、
   请求的按请求分布、SSE 首/末事件跨度 9486ms（非缓冲）、约 60s 的 lease TTL 与跨副本阻塞、
   3 个临时用户隔离及 0700 NFS 目录、refresh 重放整族撤销/logout、`scale 2→3→2`
   （7.84s / 2.66s）与直达各副本、停 gateway 后 181 次连续 `/healthz` 全 200 及恢复。
+- 2027-01-02 稍后将对外入口从 8787 切到 `0.0.0.0:8090`（仅修改 `cluster.env` 后执行
+  `./rustlin-cluster.sh up edge`）。从公网 IP `47.120.70.16:8090` 实测：`/healthz` 200，
+  同一 client TCP 连接的 40 次请求全部 200，两个实例分布 18/22，`Server: Caddy, Caddy`；
+  无 token 的 `/api/me` 返回 401 `missing_token` 且带 CORS 头。容器内层和 gateway 的
+  `:8787`、节点 Caddy 的 `:8788` 不变。
 - **限制要说清楚**：lead 双节点与 DSH 验收都在同一台 aibox、同一 Docker daemon/内核上，用
   `192.168.10.37/32` 地址别名+回环 SSH 做的**逻辑** gateway 主机，不是独立物理机/虚拟机。
   它验证了 SSH/远端 Compose 控制面、跨网络地址与同机 NFS 客户端挂载，不等同真实跨机网络、

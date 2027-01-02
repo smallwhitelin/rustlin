@@ -8,7 +8,7 @@
 网关以多个无状态副本运行（每台 gateway 主机默认 2 个）。当前生产由仓库根目录的
 `rustlin-cluster.sh` 通过 SSH 管理彼此独立的 Docker Compose 项目：infra 项目的 PostgreSQL
 和 Redis 是共享后端；每个 gateway 主机跑副本和一个本机 Caddy（服务名仍为
-`rustlin-node-proxy`）；edge 项目的 Caddy（服务名仍为 `rustlin-proxy`）监听 8787，把每个 HTTP
+`rustlin-node-proxy`）；edge 项目的 Caddy（服务名仍为 `rustlin-proxy`）监听对外入口 8090，把每个 HTTP
 请求按 `least_conn` 分给各节点。两层都主动检查 `/healthz`、对 SSE 立即 flush；运行中的 Caddy
 镜像默认是 `caddy:2.8-alpine`，不是旧同机路径的自编 L4 `rustlin-proxy`。所有节点经 NFS
 挂载同一份 `/righome`（含 `users/`、模板、skills、`bin/good` 和历史会话）。短期凭据和
@@ -51,7 +51,7 @@ Redis/PostgreSQL 容器和本地 `rustlin-users` 卷，不是当前部署路径�
 
 ```bash
 # 1. 分配一个用户
-curl -sS -X POST http://127.0.0.1:8787/api/users
+curl -sS -X POST http://127.0.0.1:8090/api/users
 ```
 
 响应 `201`（下面是字段示例，实际 token 是随机的一次性返回值）：
@@ -74,14 +74,14 @@ curl -sS -X POST http://127.0.0.1:8787/api/users
 
 ```bash
 # 2. 用 access token 调用
-curl -sS http://127.0.0.1:8787/api/me -H "Authorization: Bearer $ACCESS"
+curl -sS http://127.0.0.1:8090/api/me -H "Authorization: Bearer $ACCESS"
 
-curl -sS -X POST http://127.0.0.1:8787/api/chat \
+curl -sS -X POST http://127.0.0.1:8090/api/chat \
   -H "Authorization: Bearer $ACCESS" -H 'Content-Type: application/json' \
   -d '{"text":"你好"}'
 
 # 3. access 过期（401 invalid_token）后换新对；请串行调用 refresh
-curl -sS -X POST http://127.0.0.1:8787/api/auth/refresh \
+curl -sS -X POST http://127.0.0.1:8090/api/auth/refresh \
   -H 'Content-Type: application/json' -d "{\"refresh_token\":\"$REFRESH\"}"
 ```
 
@@ -202,7 +202,7 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
 
 所有响应带 `Access-Control-Allow-Origin: *`，`OPTIONS` 预检返回 204，允许 `Authorization` 和
 `Content-Type` 请求头。身份只来自显式 Authorization 头，没有 Cookie，所以任意来源的通配符不会
-让浏览器自动带上别人的身份。上公网前仍应加 HTTPS；不要把 8787 明文直接公开。
+让浏览器自动带上别人的身份。当前对外 edge 是明文 `:8090`，上公网仍应加 HTTPS，并限制注册和请求速率。
 
 ## 多用户隔离
 
@@ -244,7 +244,7 @@ SIGTERM，等待 rig 清理工具进程，超时则 SIGKILL 进程组。每轮�
   有需要可用 `FLUSHDB` 清 Redis。当前**没有管理员吊销/删除账户的 HTTP 接口**；不要手工改 Redis
   key 来代替正常 refresh/logout。旧的 `.accounts/*.json` 文件账户机制已移除，本版不自动迁移旧账户。
 - **限制**：`POST /api/users` 是开放注册，没有邮箱验证、管理员审批或注册限流；没有手机号/密码
-  登录或找回入口；没有管理员批量吊销。当前 Caddy 只监听明文 `:8787`（global `auto_https off`），
+  登录或找回入口；没有管理员批量吊销。当前 edge Caddy 对外监听明文 `:8090`（global `auto_https off`），
   HTTP 还没有 TLS，上公网前必须有 HTTPS 终止、注册/请求限速和防火墙。不要把 PostgreSQL/Redis
   或 NFS 端口发布到公网。单机多副本和逻辑双主机 Compose 已实测；真实物理多机限制与验证范围见
   下面的「横向扩容」和根目录 `README-DOCKER.md`。
@@ -259,9 +259,9 @@ Docker daemon 和 Compose 项目，控制器通过 SSH 调用同一份 `compose.
 | --- | --- | --- |
 | `<prefix>-infra` | `RUSTLIN_CLUSTER_INFRA_HOST`（当前 `local`） | 唯一的 PostgreSQL 17、Redis 7.4，只在 infra 私网地址发布 5432/6379；NFS 导出 `/srv/rustlin/righome` |
 | `<prefix>-node-<N>` | `cluster.nodes` 每行一台 gateway 主机 | 每主机 `RUSTLIN_GATEWAY_REPLICAS` 个无状态 gateway（默认 2）＋本机 Caddy（服务名 `rustlin-node-proxy`），只在该节点私网地址发布 8788 |
-| `<prefix>-edge` | `RUSTLIN_CLUSTER_EDGE_HOST`（当前 `local`） | edge Caddy（服务名 `rustlin-proxy`），入口 8787，上游为所有节点的 `<地址>:8788` |
+| `<prefix>-edge` | `RUSTLIN_CLUSTER_EDGE_HOST`（当前 `local`） | edge Caddy（服务名 `rustlin-proxy`），入口 8090，上游为所有节点的 `<地址>:8788` |
 
-入口链路：客户端 → edge Caddy `:8787` → 每个节点地址的 `:8788`（node Caddy）→ 本机
+入口链路：客户端 → edge Caddy `:8090` → 每个节点地址的 `:8788`（node Caddy）→ 本机
 `rustlin-gateway:8787` 副本。两层都是 Docker 中的 Caddy 2.8 HTTP 反向代理，配置由控制器生成到
 `.cluster/caddy/edge.Caddyfile`、`node-N.Caddyfile` 并只读挂载（勿手改）：
 
@@ -308,7 +308,7 @@ NFS `/srv/rustlin/righome`，各节点将它挂为共享卷 `rustlin-node-righom
   `rw,sync,no_subtree_check,no_root_squash`，只允许 `cluster.nodes` 地址和可选
   `RUSTLIN_CLUSTER_NFS_ALLOW`；`no_root_squash` 用于保留数值 UID/chown/0700 语义，不可对公网
   开放。PostgreSQL/Redis 无 TLS，只绑私网 `RUSTLIN_CLUSTER_INFRA_BIND`；node 的 8788 和 NFS
-  也只应留在私网。当前 Caddy 只开明文 `:8787`（global `auto_https off`），不做 TLS，上公网
+  也只应留在私网。当前 edge Caddy 对外只开明文 `:8090`（global `auto_https off`），不做 TLS，上公网
   仍要前置 HTTPS。
 - 首次迁移的种子可用旧 `righome` 卷：
   `sudo RUSTLIN_CLUSTER_NFS_SEED_FROM=/var/lib/docker/volumes/righome/_data ./rustlin-cluster.sh bootstrap-nfs`。
@@ -340,12 +340,16 @@ NFS `/srv/rustlin/righome`，各节点将它挂为共享卷 `rustlin-node-righom
   `scale 2→3→2`（7.84s / 2.66s）、停 gateway 后 181 次 `/healthz` 全 200 与约 5.11s 恢复；
   最后 6 容器 healthy、2 副本、PG 0/0、Redis 0、用户目录空。DSH 记录切换首个请求 758.4ms
   尾延迟（其余 p95 8.9ms，均 HTTP 200），`caddy reload` 有非致命 Caddyfile 未格式化 warning。
+- 2027-01-02 稍后将对外入口从 8787 改为 `0.0.0.0:8090`（只改 `cluster.env` 后 `up edge`）。
+  从公网 IP `47.120.70.16:8090` 用同一 client TCP 连接请求 40 次 `/healthz` 全部 200，
+  两个副本实例分布 18/22，响应 `Server: Caddy, Caddy`；无 token 的 `/api/me` 返回 401
+  `missing_token` 和 CORS 头。节点层 8788 和 gateway 的 8787 未改。
 - **限制**：双节点是同一 aibox、同一 Docker daemon/内核上通过 `192.168.10.37/32` 地址别名+
   回环 SSH 模拟的**逻辑** gateway 主机，不是独立物理机/VM；它验证了 SSH+Compose 控制面、
   两套节点项目、跨私网地址路由和同机 NFS 客户端挂载，不验证真实跨机网络、断电、跨内核
   NFSv4/UID 映射或真实基础设施故障。并发 refresh 竞态、自然 TTL 到期、进程崩溃中请求恢复
   和长时间压力测试未测；在声称生产多机前必须用真实第二主机复测。PG/Redis/NFS 仍单点，
-  Caddy 目前只监听明文 `:8787`（无 HTTPS），node 8788、PG/Redis、NFS 端口必须留私网。
+  Caddy 目前对外只监听明文 `:8090`（无 HTTPS），node 8788、PG/Redis、NFS 端口必须留私网。
 - 历史：之前 L4 多主机版 lead 87/61、DSH 165/0；同机扩容版 105/160（DSH）；单实例版
   DSH 345/345。旧路径 `compose.yaml` + `~/rustlin-gateway.sh`（同一 Docker network 中的
   gateway 副本、自编 L4 `rustlin-proxy`、PG、Redis、卷 `rustlin-users`）保留可用，但不再
